@@ -358,15 +358,17 @@ def create_app(cfg):
         need_capture()
         token=request.cookies.get(COOKIE)
         async def frames():
-            last={}
+            last={}; seen=-1
             while not await request.is_disconnected():
                 s=sessions.get(token)
                 if not s or s['expires']<time.time(): break
-                for cam,data in (await asyncio.to_thread(capture.preview_frames)).items():   # 한 번에 4대 (스레드 왕복 1번)
-                    if data and data is not last.get(cam):
+                # 새 프레임이 나올 때까지 작업 스레드에서 기다렸다가 바로 보낸다 (없으면 0.25초 뒤 돌아와 연결 · 세션을 확인).
+                # 예전처럼 33ms 마다 들여다보면 67ms 마다 오는 프레임과 박자가 어긋나 화면 간격이 50 · 100ms 로 번갈아 나간다
+                seen,frames=await asyncio.to_thread(capture.preview_wait,seen,0.25)
+                for cam,data in frames.items():
+                    if data and data is not last.get(cam):   # 같은 프레임은 다시 보내지 않는다
                         last[cam]=data
                         yield (b'--frame\r\nContent-Type: image/jpeg\r\nX-Camera: '+cam.encode()+b'\r\nContent-Length: '+str(len(data)).encode()+b'\r\n\r\n'+data+b'\r\n')
-                await asyncio.sleep(1/30)  # 카메라 15fps를 놓치지 않게 두 배로 확인. 같은 프레임은 다시 보내지 않는다
         return StreamingResponse(frames(),media_type='multipart/mixed; boundary=frame',headers={'Cache-Control':'no-store','X-Accel-Buffering':'no'})
     @app.post('/api/calibration/snapshot',dependencies=[Depends(auth)])
     def snapshot(): need_capture();return dict(count=capture.snapshot())

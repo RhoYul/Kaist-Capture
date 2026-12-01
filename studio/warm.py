@@ -474,6 +474,8 @@ class WarmCamera:
         self._classic = False         # SDK 버퍼 방식이 안 되는 장치 · SDK → 예전 방식으로만 연다
         self._loose = 0
         self._color_sensor = None     # RGB 센서 (노출 우선 · 화이트밸런스 설정용)
+        self._pv_n = 0                # 받은 프레임 수 (미리보기는 몇 장에 한 장)
+        self.on_preview = None        # 미리보기 프레임을 새로 잡을 때마다 부른다 (서비스가 JPEG 변환 스레드를 깨운다)
 
     # ── 열기 · 루프 ──
     def open(self):
@@ -579,7 +581,10 @@ class WarmCamera:
                     rec = self._recording
                     if rec is not None:
                         rec.offer(frames, align, np)
-                    if t - self._latest_at >= 1.0 / PREVIEW_FPS - 0.01:   # 30fps 스트림에서 두 장에 한 장 → 15fps
+                    # 미리보기: 30fps 스트림에서 두 장에 한 장 → 15fps. 받은 장수로 고른다 — 도착 시각으로 고르면 도착이 조금만
+                    # 흔들려도 한 장 건너뛰어 간격이 67ms · 100ms 로 들쭉날쭉해진다 (화면이 끊겨 보인다)
+                    self._pv_n += 1
+                    if self._pv_n % max(1, round(rv.COLOR_FPS / PREVIEW_FPS)) == 0 or t - self._latest_at >= 0.2:
                         color = frames.get_color_frame()
                         if color:
                             img = np.asanyarray(color.get_data()).copy()
@@ -589,6 +594,8 @@ class WarmCamera:
                                 self._frame_times = [x for x in self._frame_times if t - x < 2.0] + [t]
                                 self.fps = round(len(self._frame_times) / 2.0, 1)
                                 self.resolution = f"{img.shape[1]}x{img.shape[0]}"
+                            wake = self.on_preview
+                            if wake: wake()   # JPEG 변환 스레드를 바로 깨운다 (주기적으로 들여다보게 두면 박자가 어긋난다)
             except Exception as e:
                 logger.warning(f"[warm] {self.camera_id} ({self.serial}) 스트림 오류: {e}")
                 self.last_error = usb_hint(self.usb) or str(e)[:200]
@@ -606,15 +613,17 @@ class WarmCamera:
                         logger.warning(f"[warm] {self.camera_id} 닫힘 ({time.time() - t0:.1f}초)")
 
     # ── 미리보기 ──
-    def encode_preview(self) -> None:
+    def encode_preview(self) -> bool:
+        """새 미리보기 프레임이 있으면 JPEG 로 만든다. 만들었으면 True."""
         with self._lock:
             img = self._latest
             if img is None or (self._jpeg is not None and getattr(self, "_encoded", None) is img):
-                return
+                return False
             self._encoded = img
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
         if ok:
             self._jpeg = buf.tobytes()
+        return bool(ok)
 
     def get_frame_jpeg(self) -> Optional[bytes]:
         if time.time() - self.last_frame_at > 3:
@@ -650,6 +659,11 @@ class WarmCameraService:
 
     def __init__(self) -> None:
         self._cameras: Dict[str, WarmCamera] = {}
+        # 미리보기는 '새 프레임이 생기면 바로' 넘긴다: 카메라 스레드 → (깨움) → JPEG 변환 → (깨움) → 화면으로 보내는 쪽.
+        # 예전에는 변환 · 전송이 각자 33ms 마다 들여다봤는데, Windows 에서 33ms 쉬기는 실제 약 47ms 라 67ms 마다 오는
+        # 프레임과 박자가 어긋나 화면에 50ms · 100ms 간격이 번갈아 나갔다 (실측 2026-12-01: 중간 51ms · 상위 10% 101ms)
+        self._fresh = threading.Condition(); self._pending = False   # 변환할 새 프레임이 있다
+        self._jpeg_cond = threading.Condition(); self.jpeg_seq = 0    # 새 JPEG 가 나올 때마다 1 씩 는다
         logger.warning("[warm] 카메라 찾는 중")
         self._build(rv.discover_devices())
         self._encoder = threading.Thread(target=self._encode_loop, daemon=True, name="warm-preview")
@@ -662,6 +676,7 @@ class WarmCameraService:
         cams = {f"cam_{i + 1}": WarmCamera(f"cam_{i + 1}", s) for i, s in enumerate(serials)}
         info = _device_info()
         for cam in cams.values():
+            cam.on_preview = self._wake_encoder
             cam.model = info.get(cam.serial, {}).get("model", ""); cam.usb = info.get(cam.serial, {}).get("usb", "")
             if usb_hint(cam.usb): logger.warning(f"[warm] {cam.camera_id} ({cam.serial}) {usb_hint(cam.usb)}")
         # 4대를 동시에 열면 장치가 멈추는 경우가 있어 하나씩 연다 (실측: 순차 열기는 안정적)
@@ -739,12 +754,29 @@ class WarmCameraService:
                     cls._instance = cls()
         return cls._instance
 
+    def _wake_encoder(self) -> None:
+        """카메라 스레드가 미리보기 프레임을 새로 잡았다 (가볍게: 표시만 하고 깨운다)."""
+        with self._fresh:
+            self._pending = True; self._fresh.notify()
+
     def _encode_loop(self) -> None:
         while True:
+            with self._fresh:
+                if not self._pending: self._fresh.wait(0.1)   # 새 프레임이 오면 바로 깬다 (안 와도 0.1초마다 확인)
+                self._pending = False
+            made = False
             for cam in list(self._cameras.values()):
-                try: cam.encode_preview()
+                try: made = cam.encode_preview() or made
                 except Exception: pass
-            time.sleep(1.0 / (PREVIEW_FPS * 2))
+            if made:
+                with self._jpeg_cond:
+                    self.jpeg_seq += 1; self._jpeg_cond.notify_all()
+
+    def wait_preview(self, seen: int, timeout: float = 0.25) -> int:
+        """seen 번 뒤로 새 JPEG 가 나올 때까지 (길어도 timeout 초) 기다린다. 지금 번호를 돌려준다."""
+        with self._jpeg_cond:
+            if self.jpeg_seq == seen: self._jpeg_cond.wait(timeout)
+            return self.jpeg_seq
 
     def shutdown(self) -> None:
         """서버 종료 때 스트림을 정상적으로 닫는다 (강제 종료로 장치가 멈추는 것을 줄인다)."""

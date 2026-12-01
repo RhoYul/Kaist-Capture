@@ -91,6 +91,17 @@ class Capture:
         if self.preview is None: return {}
         cams=self.preview._cameras
         return {c:(cams[c].get_frame_jpeg() if c in cams else None) for c in CAMERAS}
+    def preview_wait(self,seen,timeout=0.25):
+        """미리보기 스트림용: 새 프레임이 나올 때까지 (길어도 timeout 초) 기다렸다가 (번호, {cam: JPEG}) 를 돌려준다.
+        seen 은 지난번에 받은 번호. 주기적으로 들여다보지 않고 프레임이 생기는 즉시 보내야 화면 간격이 고르다."""
+        if self.cfg['demo']:
+            tick=int(time.time()*15)
+            if tick==seen: time.sleep(min(timeout,max(0.0,(tick+1)/15-time.time())))
+            return int(time.time()*15),self.preview_frames()
+        if self.preview is None: self.cameras()   # 처음 한 번 카메라 열기
+        if self.preview is None or not hasattr(self.preview,'wait_preview'):
+            time.sleep(min(timeout,1/30)); return seen,self.preview_frames()
+        return self.preview.wait_preview(seen,timeout),self.preview_frames()
     def snapshot(self):
         with self.lock:
             if self.busy: raise ValueError('현재 작업 완료 후 캡처하세요')
