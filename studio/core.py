@@ -113,6 +113,10 @@ DEFAULTS = dict(role='capture', host='127.0.0.1', port=8765, data_dir='./data', 
                 white_balance='lock',
                 # RGB 노출 우선: False = 끔 (어두워도 fps 를 낮추지 않는다) · True = 카메라 기본 (어두우면 fps 가 떨어질 수 있음)
                 auto_exposure_priority=False,
+                # 프레임 번호 · 시각: 'counter' = 카메라 프레임 번호 (CSV 5열 · 기본) · 'legacy' = 예전 방식 (되돌릴 때)
+                frame_clock='counter',
+                # 셔터 맞추기 (frame_clock='counter' 일 때): 서버를 켤 때 · 시차가 막는 값을 넘을 때 4대 셔터를 맞춘다
+                shutter_align=True, shutter_target_ms=10.0, shutter_block_ms=12.0, shutter_tries=10,
                 # 연속 촬영: QC 를 안 했거나 검수를 기다리는 에피소드가 이만큼 쌓이면 촬영을 막는다 (QC 일괄 실행 · 검수 후 계속)
                 max_pending=10,
                 # QC 전체 PASS 에피소드는 자동 승인 · NAS 전송. WARN · FAIL 이 하나라도 있으면 작업자 검수를 기다린다
@@ -141,6 +145,7 @@ def load_config(p):
         size=(int(cfg['capture_width']),int(cfg['capture_height']))
         if size not in RESOLUTIONS: raise ValueError('capture_width × capture_height 는 '+' · '.join(f'{w}×{h}' for w,h in sorted(RESOLUTIONS))+' 중 하나')
         if int(cfg['capture_fps']) not in (15,30): raise ValueError('capture_fps 는 15 또는 30')
+        if cfg['frame_clock'] not in ('legacy','counter'): raise ValueError("frame_clock 은 legacy 또는 counter")
         cfg['capture_width'],cfg['capture_height'],cfg['capture_fps']=size[0],size[1],int(cfg['capture_fps'])
     cfg['data_dir']=str(Path(cfg['data_dir']).resolve())
     return cfg

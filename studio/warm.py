@@ -27,6 +27,7 @@ from typing import Dict, List, Optional
 
 import cv2
 
+from . import shutter
 from .vendor import realsense as rv
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,11 @@ _wb_locked: Optional[int] = None   # "lock" 으로 정해진 값 (다시 열린 
 # RGB 노출 우선 (capture.json 의 auto_exposure_priority). 켜져 있으면 어두울 때 카메라가 노출 시간을 늘리려고
 # 스스로 fps 를 낮춘다 (진단 실측: 끊김 없이 10초 290장 = 약 29fps). False = 끔 → 항상 설정 fps (기본)
 AE_PRIORITY = False
+# 프레임 번호 · 시각 기준 (capture.json 의 frame_clock).
+#   "legacy"  = 예전 방식: librealsense global time 으로 격자 번호를 매긴다
+#   "counter" = global time 을 끄고 카메라 프레임 번호로 번호를 매긴다 (정상 프레임을 버리지 않는다) · CSV 에 frame_number · is_copy 추가
+FRAME_CLOCK = "legacy"
+TAIL_WAIT_S = 0.3            # counter 방식: 녹화 끝에서 늦게 도착하는 프레임을 기다리는 시간
 
 
 def _rs():
@@ -204,7 +210,8 @@ class _Recording:
     RAW_MAX = 300   # 카메라 1대 10초 분량 (기본 · 녹화 길이가 길면 WarmSession 이 늘린다)
 
     def __init__(self, serial: str, out_dir: Path, cam_name: str, intr: dict, go_at: float, raw_max: int = 0,
-                 grid: Optional[_Grid] = None, rec_at: Optional[float] = None, preroll_dir: Optional[Path] = None) -> None:
+                 grid: Optional[_Grid] = None, rec_at: Optional[float] = None, preroll_dir: Optional[Path] = None,
+                 clock: Optional[shutter.CameraClock] = None) -> None:
         self.rec = rv.RealSenseRecorder(serial)
         self.cam_name = cam_name
         self.go_at = go_at
@@ -224,6 +231,13 @@ class _Recording:
         self._anchor = None       # 격자 기준 시각 ms (0번 슬롯의 시각)
         self._ts_off: Optional[float] = None
         self._prev = None         # 마지막으로 쓴 프레임 (슬롯 채우기용)
+        # 카메라 프레임 번호 방식 (clock 이 있을 때): 시각 환산 오프셋은 녹화를 시작할 때 한 번 정해 끝까지 쓴다
+        self.clock = clock
+        self._offset: Optional[float] = None
+        self._num0: Optional[int] = None     # 첫 프레임의 카메라 번호 · 격자 번호
+        self._slot0 = 0
+        self._last_num: Optional[int] = None
+        self._meta: List[tuple] = []          # 쓴 순서대로 (카메라 번호, 복사 여부) → CSV 뒤쪽 열
         self.stop_at: Optional[float] = None
         self.first_at: Optional[float] = None   # 실제로 기록을 시작한 첫 프레임의 호스트 시각
         self.accepted = 0                       # 기록하려고 받은 프레임 수 (화면의 실시간 프레임 수)
@@ -266,7 +280,7 @@ class _Recording:
         rec._writer_thread.start()
         return rec
 
-    def offer(self, frames, align, np=None) -> None:
+    def offer(self, frames, align, np=None, stamp=None) -> None:
         """카메라 스레드에서 프레임마다 호출 — 가볍게: 붙잡아 큐에 넣기만 한다."""
         host_t = _arrival(frames, time.time())   # 꺼낸 시각이 아니라 도착한 시각
         if self.closing or host_t < self.go_at:
@@ -277,7 +291,7 @@ class _Recording:
         warm_up = host_t < self.rec_at          # 프리롤 (카운트다운) 프레임 — 처리만 하고 에피소드에는 쓰지 않는다
         try:
             frames.keep()                      # 다음 wait_for_frames 뒤에도 이 프레임을 쓸 수 있게
-            self._raw.put_nowait((frames, host_t))
+            self._raw.put_nowait((frames, host_t, stamp))
             if warm_up:
                 return
             if self.first_at is None:
@@ -304,19 +318,20 @@ class _Recording:
     def _process_loop(self) -> None:
         import numpy as np
         slot_ms = 1000.0 / max(1, rv.COLOR_FPS)
+        prev_num = None
         try:
             while True:
                 item = self._raw.get()
                 if item is None:
                     break
-                frames, host_t = item
+                frames, host_t, stamp = item
                 if host_t < self.rec_at:
                     self._warm(frames, host_t, slot_ms)
                     continue
                 self._end_preroll()
                 slot = None
                 if self.grid is not None:
-                    slot = self._slot(frames, host_t)
+                    slot = self._slot(frames, host_t) if self.clock is None else self._counter_slot(stamp)
                     if slot is None:
                         continue                   # 격자 시작 전 프레임 · 이미 쓴 슬롯 (정렬하지 않고 버린다)
                     if self.grid.total is not None and slot >= self.grid.total:
@@ -328,25 +343,30 @@ class _Recording:
                     continue
                 if not self._intr_written:
                     self._write_intrinsics(color)
-                hw_ts = color.get_timestamp()
-                if self._last_hw is not None:
-                    gap = int(round((hw_ts - self._last_hw) / slot_ms))
-                    if gap > 1: self.missing += gap - 1
-                self._last_hw = hw_ts
+                if self.clock is None:
+                    hw_ts = color.get_timestamp(); num = None
+                    if self._last_hw is not None:
+                        gap = int(round((hw_ts - self._last_hw) / slot_ms))
+                        if gap > 1: self.missing += gap - 1
+                    self._last_hw = hw_ts
+                else:
+                    num, hw_ts = stamp[0], stamp[1] + self._offset     # 카메라 시각을 PC 시각으로
+                    if self._last_num is not None: self.missing += num - self._last_num - 1
+                    self._last_num = num
                 color_img = np.asanyarray(color.get_data()).copy()
                 depth_img = np.asanyarray(depth.get_data()).copy()
-                cur = (color_img, depth_img, hw_ts, host_t)
+                cur = (color_img, depth_img, hw_ts, host_t); cur_num = num
                 if slot is None:
                     slot = self.frame_idx
                 # 받지 못한 슬롯 (직전에 쓴 번호와 이 프레임 사이) 은 시간상 가까운 쪽 프레임으로 채운다
                 start = self.frame_idx
                 for j in range(start, slot):
                     near_prev = self._prev is not None and (j - (start - 1)) <= (slot - j)
-                    self._put(j, self._prev if near_prev else cur)
+                    self._put(j, self._prev if near_prev else cur, prev_num if near_prev else cur_num, 1)
                     self.filled += 1
-                self._put(slot, cur)
+                self._put(slot, cur, cur_num, 0)
                 self.frame_idx = slot + 1
-                self._prev = cur
+                self._prev = cur; prev_num = cur_num
         except Exception as e:
             logger.exception(f"[warm] {self.cam_name} 녹화 처리 오류")
             if not self.rec._capture_error:
@@ -383,9 +403,44 @@ class _Recording:
         if pre is not None:
             pre._frame_queue.put(None, timeout=60)
 
-    def _put(self, idx: int, frame: tuple) -> None:
+    def _put(self, idx: int, frame: tuple, num: Optional[int] = None, copied: int = 0) -> None:
         # 쓰기 스레드가 밀리면 여기서 기다린다 (버리지 않음 · 카메라 스레드는 영향 없음)
         self.rec._frame_queue.put((idx,) + frame, timeout=60)
+        if self.clock is not None:
+            self._meta.append((num, copied))
+
+    def _counter_slot(self, stamp) -> Optional[int]:
+        """카메라 프레임 번호로 정한 격자 슬롯. 시각은 첫 프레임의 자리를 정할 때만 쓰고, 그 뒤는 번호 차이만 센다
+        → 시각이 흔들려도 정상 프레임을 버리거나 번호가 밀리지 않는다."""
+        if stamp is False:
+            return None
+        if stamp is None:
+            raise RuntimeError("카메라 하드웨어 시각 · 프레임 번호를 읽지 못함 (RealSense 메타데이터 등록 확인)")
+        num, dev = stamp
+        if self._num0 is None:
+            self._offset = self.clock.offset()
+            if self._offset is None:
+                raise RuntimeError("카메라 시계가 아직 준비되지 않음 — 몇 초 뒤 다시 촬영하세요")
+            t = dev + self._offset
+            self.grid.report(self.cam_name, t)
+            self._num0, self._slot0 = num, int(round((t - self.grid.wait()) / self.grid.period))
+        elif num <= self._last_seen:
+            raise RuntimeError(f"카메라 프레임 번호가 되돌아감 ({self._last_seen} → {num})")
+        self._last_seen = num
+        k = self._slot0 + num - self._num0
+        return k if k >= self.frame_idx else None      # 격자 시작 전 프레임
+
+    def extend_csv(self) -> None:
+        """원본 쓰기 스레드가 만든 CSV 뒤에 frame_number · is_copy 열을 붙인다 (쓰기가 끝난 뒤 · 원본 파일은 바꾸지 않는다)."""
+        if self.clock is None:
+            return
+        path = Path(self.rec._out["timestamps_path"])
+        lines = path.read_text().splitlines()
+        if len(lines) - 1 != len(self._meta):
+            raise RuntimeError(f"CSV 줄 수({len(lines) - 1})와 쓴 프레임 수({len(self._meta)})가 다름")
+        out = [lines[0] + ",frame_number,is_copy"] + [f"{l},{n},{c}" for l, (n, c) in zip(lines[1:], self._meta)]
+        tmp = path.with_suffix(".csv.tmp")
+        tmp.write_text("\n".join(out) + "\n"); tmp.replace(path)
 
     def _slot(self, frames, host_t: float) -> Optional[int]:
         """이 프레임의 격자 슬롯 번호. 쓰지 않을 프레임(격자 시작 전 · 이미 쓴 슬롯)이면 None."""
@@ -435,7 +490,7 @@ class _Recording:
             if 0 < g.total - self.frame_idx <= g.tail_max:
                 try:
                     for j in range(self.frame_idx, g.total):
-                        self._put(j, self._prev); self.filled += 1
+                        self._put(j, self._prev, self._last_num, 1); self.filled += 1
                     self.frame_idx = g.total
                 except Exception as e:
                     self.rec._capture_error = f"녹화 처리 오류: {e}"
@@ -476,6 +531,9 @@ class WarmCamera:
         self._color_sensor = None     # RGB 센서 (노출 우선 · 화이트밸런스 설정용)
         self._pv_n = 0                # 받은 프레임 수 (미리보기는 몇 장에 한 장)
         self.on_preview = None        # 미리보기 프레임을 새로 잡을 때마다 부른다 (서비스가 JPEG 변환 스레드를 깨운다)
+        self.clock = shutter.CameraClock()   # 카메라 시계 (frame_clock=counter 일 때만 모은다)
+        self._reopen = threading.Event()     # 셔터 시점을 다시 잡으려고 스트림을 닫았다 여는 요청
+        self.opened = 0                      # 지금까지 연 횟수
 
     # ── 열기 · 루프 ──
     def open(self):
@@ -503,6 +561,15 @@ class WarmCamera:
         try: self._color_sensor = profile.get_device().first_color_sensor()
         except Exception: self._color_sensor = None
         color_notes = _apply_color_options(rs, self._color_sensor, self.camera_id)   # 다시 열 때도 같은 설정
+        if FRAME_CLOCK == "counter":
+            # global time 을 끈다 → get_timestamp 가 카메라 자체 시각. 끄지 못하면 열기 실패로 처리 (휜 시각으로 찍지 않는다)
+            for s in profile.get_device().query_sensors():
+                if s.supports(rs.option.global_time_enabled):
+                    s.set_option(rs.option.global_time_enabled, 0)
+                    if s.get_option(rs.option.global_time_enabled) != 0:
+                        raise RuntimeError("global time 을 끄지 못함")
+            color_notes += " · global time 끔"
+        self.clock.reset(); self.opened += 1
         logger.warning(f"[warm] {self.camera_id} ({self.serial}) 열림 {ci.width}x{ci.height}@{rv.COLOR_FPS} · "
                        + (f"SDK 버퍼 {SDK_QUEUE}장" if self._fq is not None else "SDK 버퍼 없음 (예전 방식)")
                        + (" · " + color_notes if color_notes else ""))
@@ -563,6 +630,8 @@ class WarmCamera:
                 opened = None
                 last_good = time.time(); got_any = False
                 while self._running:
+                    if self._reopen.is_set() and self._recording is None:
+                        break                  # 스트림을 닫고 다시 연다 (셔터 맞추기)
                     try:
                         frames = self._receive(pipeline)
                         if frames is None:
@@ -578,9 +647,10 @@ class WarmCamera:
                             raise RuntimeError("5초 동안 프레임이 오지 않음 — 다시 연결")
                         continue
                     t = time.time(); self.last_frame_at = t
+                    stamp = self._stamp(frames, t) if FRAME_CLOCK == "counter" else None
                     rec = self._recording
                     if rec is not None:
-                        rec.offer(frames, align, np)
+                        rec.offer(frames, align, np, stamp)
                     # 미리보기: 30fps 스트림에서 두 장에 한 장 → 15fps. 받은 장수로 고른다 — 도착 시각으로 고르면 도착이 조금만
                     # 흔들려도 한 장 건너뛰어 간격이 67ms · 100ms 로 들쭉날쭉해진다 (화면이 끊겨 보인다)
                     self._pv_n += 1
@@ -605,12 +675,31 @@ class WarmCamera:
                     rec.close(f"스트림 오류: {e}")
                 time.sleep(3.0)
             finally:
+                self._reopen.clear()
                 if pipeline is not None:
                     t0 = time.time()
                     try: pipeline.stop()
                     except Exception as e: logger.warning(f"[warm] {self.camera_id} 닫기 오류: {e}")
                     if not self._running:
                         logger.warning(f"[warm] {self.camera_id} 닫힘 ({time.time() - t0:.1f}초)")
+
+    def _stamp(self, frames, now: float):
+        """(카메라 프레임 번호, 카메라 시각 ms). 카메라 자체 시각이 아니면 None (메타데이터 미등록)."""
+        try:
+            color = frames.get_color_frame()
+            if not color:
+                return False           # 컬러가 없는 묶음 — 이 프레임만 건너뛴다 (번호 차이로 유실이 세어진다)
+            if color.get_frame_timestamp_domain() != _rs().timestamp_domain.hardware_clock:
+                return None
+            num = int(color.get_frame_number())
+            return num, self.clock.add(num, float(color.get_timestamp()), _arrival(frames, now) * 1000.0)
+        except Exception:
+            return None
+
+    def reopen(self) -> None:
+        """셔터 시점을 다시 잡는다 (녹화 중이면 아무것도 하지 않는다)."""
+        if self._recording is None:
+            self._reopen.set()
 
     # ── 미리보기 ──
     def encode_preview(self) -> bool:
@@ -791,6 +880,44 @@ class WarmCameraService:
     def list_cameras(self) -> List[dict]:
         return [c.get_status() for c in self._cameras.values()]
 
+    def shutter_spread(self) -> Optional[float]:
+        """지금 4대 셔터 시차 (ms). 아직 재지 못했으면 None."""
+        return shutter.spread({k: c.clock for k, c in self._cameras.items()})
+
+    def _wait_clocks(self, timeout: float) -> bool:
+        end = time.time() + timeout
+        while time.time() < end:
+            if all(c.clock.ready() for c in self._cameras.values()):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def align_shutter(self, target: float = 10.0, max_tries: int = 10, log=None) -> dict:
+        """4대 셔터 시차를 target(ms) 안으로. 벗어난 카메라를 한 대씩만 다시 켠다 (동시에 열면 장치가 멈출 수 있다)."""
+        say = log or (lambda m: logger.warning("[shutter] " + m))
+        t0, history = time.time(), []
+        for n in range(max_tries + 1):
+            if not self._wait_clocks(20.0):
+                return dict(ok=False, reason="카메라 시각을 읽지 못함 (연결 · 메타데이터 확인)", tries=n, history=history, seconds=round(time.time() - t0, 1))
+            values, period = shutter.phases({k: c.clock for k, c in self._cameras.items()})
+            width = shutter.arc(list(values.values()), period)
+            history.append(round(width, 1))
+            if width <= target:
+                say(f"셔터 시차 {width:.1f}ms (다시 켠 횟수 {n})")
+                return dict(ok=True, spread_ms=round(width, 2), tries=n, history=history, seconds=round(time.time() - t0, 1))
+            if n == max_tries:
+                break
+            cam = self._cameras[shutter.plan(values, period, target)[0]]
+            say(f"셔터 시차 {width:.1f}ms > {target:g}ms — {cam.camera_id} 다시 켬")
+            before = cam.opened
+            cam.reopen()
+            end = time.time() + 30
+            while cam.opened == before and time.time() < end:
+                time.sleep(0.1)
+            if cam.opened == before:
+                return dict(ok=False, reason=f"{cam.camera_id} 다시 켜기 실패", tries=n + 1, history=history, seconds=round(time.time() - t0, 1))
+        return dict(ok=False, reason=f"{max_tries}번 안에 맞추지 못함", spread_ms=round(width, 2), tries=max_tries, history=history, seconds=round(time.time() - t0, 1))
+
     def serials(self) -> List[str]:
         return [c.serial for c in self._cameras.values()]
 
@@ -832,7 +959,8 @@ class WarmSession:
         self._grid = _Grid(rv.COLOR_FPS, len(cams), int(round(seconds * rv.COLOR_FPS)) if seconds else None)
         for c in cams:
             r = _Recording(c.serial, out_dir, c.camera_id, c._intr, go_at, raw_max, self._grid,
-                           rec_at=self.rec_at, preroll_dir=self._preroll_dir)
+                           rec_at=self.rec_at, preroll_dir=self._preroll_dir,
+                           clock=c.clock if FRAME_CLOCK == "counter" else None)
             self._recordings[c.camera_id] = r
             self._recorders.append(r.rec)
         for c in cams:
@@ -865,6 +993,8 @@ class WarmSession:
         firsts = [r.first_at for r in recs if r.first_at is not None]
         if firsts:
             stop = max(firsts) + seconds + 1.0 / max(1, rv.COLOR_FPS)
+            if any(r.clock is not None for r in recs):
+                stop += TAIL_WAIT_S      # 장수는 프레임 번호로 끊는다. USB 지연으로 늦게 오는 마지막 프레임까지 기다린다
             for r in recs:
                 if r.stop_at is None:
                     r.stop_at = stop
@@ -896,6 +1026,9 @@ class WarmSession:
                 r.rec._capture_error = "녹화 처리 시간 초과"
             t = r.rec._writer_thread
             if t: t.join(timeout=120.0)
+            if not (r.rec._capture_error or r.rec._writer_error):
+                try: r.extend_csv()
+                except Exception as e: r.rec._writer_error = f"시각 파일 저장 오류: {e}"
             error = r.rec._capture_error or r.rec._writer_error
             results[name] = {"error": f"{r.rec.serial}: {error}"} if error else dict(r.rec._out, missing=r.missing, dropped=r.dropped, filled=r.filled,
                                                                                     preroll_frames=r.warmed, preroll_missing=r.pre_missing)

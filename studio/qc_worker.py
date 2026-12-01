@@ -24,8 +24,9 @@ def main(argv):
     folder, scene, out = argv[1], argv[2], Path(argv[3])
     from .presets import PRESETS
     from .vendor.capture_qc import run_capture_qc
+    from . import sync_qc
     try:
-        result = run_capture_qc(folder, **PRESETS[scene])
+        result = sync_qc.apply(folder, run_capture_qc(folder, **PRESETS[scene]))
     except Exception as e:
         result = dict(ok=False, error=f'{type(e).__name__}: {e}')
     tmp = out.with_suffix('.tmp')

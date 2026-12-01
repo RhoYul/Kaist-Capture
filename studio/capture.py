@@ -8,6 +8,7 @@ from .core import now, uid, save_json, digest
 from .presets import PRESETS
 from .vendor.calibration import compute_extrinsics_charuco
 from .vendor.capture_qc import run_capture_qc
+from . import sync_qc
 from .exporter import make_bundle, CAMERAS, public_extrinsics, episode_mark, EPISODE_MARK, task_object
 
 def clean(value):
@@ -53,11 +54,34 @@ class Capture:
                     warm.SDK_QUEUE=int(self.cfg.get('sdk_queue',32))   # 카메라 SDK 안의 프레임 버퍼 (0 = 예전 방식)
                     warm.WHITE_BALANCE=self.cfg.get('white_balance','lock')   # "lock" · 숫자(K) · "auto"
                     warm.AE_PRIORITY=bool(self.cfg.get('auto_exposure_priority',False))   # False = 노출 우선 끔 (fps 고정)
+                    warm.FRAME_CLOCK=str(self.cfg.get('frame_clock','counter'))   # 카메라를 열기 전에 정한다
                     self.preview=WarmCameraService.get()
+                    if warm.FRAME_CLOCK=='counter' and self.cfg.get('shutter_align'): self.executor.submit(self._align_shutter)
                 self._preview_thread=threading.Thread(target=open_cameras,daemon=True,name='warm-open'); self._preview_thread.start()
                 self._preview_thread.join(15)   # 정상이면 몇 초 안에 끝난다
             if self.preview is None: return []
         return self.preview.list_cameras()
+    # ── 셔터 시차 (frame_clock=counter) ──
+    def _align_shutter(self):
+        """4대 셔터 시점을 맞춘다 (녹화 · QC · 캘리브레이션과 겹치지 않게 executor 에서 · 촬영 준비 때만)."""
+        with self.lock:
+            if self.busy: return
+            self.busy='aligning'
+        try:
+            r=self.preview.align_shutter(float(self.cfg['shutter_target_ms']),int(self.cfg['shutter_tries']),log=lambda m:self.db.log('shutter',m))
+            if not r['ok']: self.db.log('shutter','셔터 맞추기 실패: '+r['reason']+' · 시차 '+str(r['history']),'error')
+        except Exception as e: self.db.log('shutter','셔터 맞추기 오류: '+str(e),'error')
+        finally: self.busy=None
+    def _check_shutter(self):
+        """녹화 전 시차 확인. 막는 값을 넘으면 녹화하지 않는다 (맞추기가 켜져 있으면 뒤에서 다시 맞춘다)."""
+        if self.cfg['demo'] or self.cfg.get('frame_clock')!='counter': return None
+        width=self.preview.shutter_spread()
+        if width is None: raise ValueError('카메라 시각을 아직 재지 못했습니다. 몇 초 뒤 다시 누르세요 (계속되면 RealSense 메타데이터 등록 확인)')
+        if width>float(self.cfg['shutter_block_ms']):
+            if self.cfg.get('shutter_align'): self.executor.submit(self._align_shutter)
+            raise ValueError(f"4대 셔터 시차 {width:.1f}ms — {float(self.cfg['shutter_block_ms']):g}ms 를 넘어 녹화하지 않습니다"
+                             +('. 다시 맞추는 중이니 잠시 뒤 다시 누르세요' if self.cfg.get('shutter_align') else ''))
+        return round(width,2)
     def serials(self): return [c['serial'] for c in self.cameras()]
     def resolution(self): return f"{self.cfg['capture_width']}x{self.cfg['capture_height']}"
     def calibration_mismatch(self,cal):
@@ -160,8 +184,10 @@ class Capture:
             if limit and waiting>=limit: raise ValueError(f'아직 보내지 않은 촬영이 {waiting}개입니다 (최대 {limit}). QC 일괄 실행 후 검수가 필요한 것을 처리하면 계속 촬영할 수 있습니다')
             d=self.disk()
             if d['low']: raise ValueError(f"저장 공간이 부족합니다 (남은 공간 {d['free']/1024**3:.1f}GB, 최소 {d['min_free']/1024**3:.0f}GB). 전송을 끝내 원본이 지워지거나, 보내지 않을 에피소드를 삭제한 뒤 촬영하세요")
+            width=self._check_shutter()
             key=self.new_episode_id(); out=self.root/'episodes'/key; out.mkdir(parents=True)
             ep=dict(task_id=task['id'],task_name=task['name'],scene=task.get('scene','3D'),object=task_object(task),station=self.cfg['station'],demo=self.cfg['demo'],created_at=now(),status='preparing',duration=seconds,calibration=cal,transfer_status='not_sent')
+            if width is not None: ep['shutter_spread_ms']=width
             self.db.put('episode',key,ep); save_json(out/'extrinsics.json',public_extrinsics(cal))  # PhysicalAI 와 같은 키만
             self.busy='recording'; self.live=dict(episode=key,seconds=seconds,fps=int(self.cfg['capture_fps']),phase='preparing',started=None,until=None,
                                                   countdown=self.COUNTDOWN,go=None)
@@ -340,7 +366,8 @@ class Capture:
         ep=self.db.get('episode',key)
         if self.cfg['demo']:
             return dict(ok=True,overall='PASS',checks=[dict(name='demo',label='데모 데이터',status='PASS',detail='UI·전송 검증용 모의 결과. 실제 QC 알고리즘 실행 결과가 아닙니다.')],demo=True)
-        return run_capture_qc(str(self.root/'episodes'/key),**PRESETS[ep['scene']])
+        folder=str(self.root/'episodes'/key)
+        return sync_qc.apply(folder,run_capture_qc(folder,**PRESETS[ep['scene']]))
     def _qc(self,key):
         """export 서버가 다른 PC 일 때: 이 서버에서 QC (예전 방식)."""
         try:
