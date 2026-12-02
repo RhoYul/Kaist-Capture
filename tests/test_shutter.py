@@ -47,6 +47,15 @@ class ClockTests(unittest.TestCase):
         c.add(3, 0, 1e12 + 90 * P)
         self.assertFalse(c.ready()); self.assertIsNone(c.offset()); self.assertIn("되돌아감", c.error)
 
+    def test_same_frame_delivered_twice_is_ignored(self):
+        # 실측 2026-12-02: SDK 가 같은 컬러 프레임(같은 번호)을 한 번 더 넘겨준다 → 시계를 비우면 안 된다
+        c = shutter.CameraClock()
+        for n in range(80): c.add(n, n * P, 1e12 + n * P)
+        off = c.offset()
+        self.assertAlmostEqual(c.add(79, 79 * P, 1e12 + 80 * P), 79 * P, places=6)
+        self.assertTrue(c.ready()); self.assertEqual(c.offset(), off); self.assertEqual((c.error, c.dups), ("", 1))
+        c.add(80, 80 * P, 1e12 + 80 * P); self.assertEqual(len(c._rows), 81)   # 중복은 쌓이지 않았다
+
 
 class PhaseTests(unittest.TestCase):
     def clocks(self, ph, per=None):
@@ -87,7 +96,7 @@ class RecordingTests(unittest.TestCase):
     def setUp(self): self.tmp = tempfile.TemporaryDirectory(); self.out = Path(self.tmp.name)
     def tearDown(self): self.tmp.cleanup()
 
-    def record(self, total=40, lost=None, jitter=0.0, phases=(0, 4, 9, 2), bad=None):
+    def record(self, total=40, lost=None, jitter=0.0, phases=(0, 4, 9, 2), bad=None, dup=()):
         """4대 동시 녹화. 카메라마다 프레임 번호 시작 · 카메라 시계 기준이 다르다."""
         grid = warm._Grid(30, 4, total); t0 = time.time() + 1; recs = {}; rnd = random.Random(2)
         with patch.object(warm.rv, "COLOR_W", 64), patch.object(warm.rv, "COLOR_H", 48), patch.object(warm, "_arrival", lambda f, now: f.at):
@@ -104,6 +113,9 @@ class RecordingTests(unittest.TestCase):
                         stamp = (num - 50, dev) if bad == (cam, j) else (num, dev)
                         f = _Frames(j); f.at = at
                         r.offer(f, _Align(), np, stamp)
+                        if (cam, j) in dup:                  # 같은 프레임이 한 번 더 온다
+                            f = _Frames(j); f.at = at
+                            r.offer(f, _Align(), np, stamp)
                 threading.Thread(target=feed, daemon=True).start()
             end = time.time() + 20
             while not all(r.done for r in recs.values()) and time.time() < end:
@@ -155,6 +167,17 @@ class RecordingTests(unittest.TestCase):
             while not r.done and time.time() < end: time.sleep(0.01)
             r.rec._writer_thread.join(5)
         self.assertIn("메타데이터", r.rec._capture_error)
+
+    def test_same_frame_twice_is_skipped_not_an_error(self):
+        recs = self.record(dup={("cam_2", 15), ("cam_4", 0), ("cam_4", 30)})
+        for cam, r in recs.items():
+            self.assertFalse(r.rec._capture_error, r.rec._capture_error)
+            r.extend_csv(); rows = self.rows(cam)
+            nums = [int(x["frame_number"]) for x in rows]
+            self.assertEqual(nums, list(range(nums[0], nums[0] + 40)))      # 중복 없이 연속
+            self.assertEqual((r.filled, r.missing), (0, 0))
+        self.assertEqual((recs["cam_1"].dups, recs["cam_2"].dups, recs["cam_4"].dups), (0, 1, 2))
+        self.assertEqual(sync_qc.check(self.out)["status"], "PASS")
 
     def test_frameset_without_color_is_skipped(self):
         with patch.object(warm.rv, "COLOR_W", 64), patch.object(warm.rv, "COLOR_H", 48):

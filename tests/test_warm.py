@@ -117,6 +117,29 @@ class WarmRecordingTests(unittest.TestCase):
         self.assertTrue(all(c._recording is None for c in svc._cameras.values()))
         self.assertEqual(len(s._recorders), 4)
 
+    def test_diag_log_is_written_next_to_episodes_only(self):
+        svc = _Service(); s = warm.WarmSession(svc); ep = self.out / "episodes" / "ep_1"
+        s.start(ep)
+        stop = threading.Event()
+        def feed(cam):
+            i = 0
+            while not stop.is_set():
+                rec = cam._recording
+                if rec: rec.offer(_Frames(i), _Align(), np); i += 1
+                time.sleep(0.01)
+        ts = [threading.Thread(target=feed, args=(c,), daemon=True) for c in svc._cameras.values()]
+        [t.start() for t in ts]; time.sleep(0.4)
+        res = s.stop(); stop.set()
+        self.assertTrue(all("error" not in r for r in res.values()), res)
+        d = self.out / "diag" / "ep_1"
+        rows = (d / "cam_2.csv").read_text().splitlines()
+        self.assertEqual(rows[0], "pc_time,kind,color_num,color_arrival,depth_num,depth_arrival,raw_queue")
+        kinds = {r.split(",")[1] for r in rows[1:]}
+        self.assertEqual(kinds, {"set", "proc"})
+        self.assertEqual(json.loads((d / "cam_2.json").read_text())["frames"], res["cam_2"]["frame_count"])
+        self.assertTrue((d / "cpu.csv").read_text().startswith("pc_time,system_cpu_pct,process_cpu_pct"))
+        self.assertFalse(any(p.name == "diag" for p in ep.iterdir()))           # 에피소드 폴더 (NAS 로 가는 것) 에는 없음
+
     def test_length_counts_from_the_latest_first_recorded_frame(self):
         # 녹화 길이는 버튼 시각이 아니라 4대 모두 첫 프레임이 실제로 기록된 시각부터. 끝 시각은 4대 공통 (장수는 격자가 끊는다)
         svc = _Service(); s = warm.WarmSession(svc); s.start(self.out, seconds=10)

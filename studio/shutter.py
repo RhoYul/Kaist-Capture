@@ -28,11 +28,16 @@ class CameraClock:
             self._raw: Optional[float] = None
             self._wraps = 0
             self.error = ""
+            self.dups = 0
 
     def add(self, number: int, device_ms: float, arrival_ms: float) -> Optional[float]:
-        """프레임 하나. 이어지는(되감김을 편) 카메라 시각 ms 를 돌려준다. 번호가 되돌아가면 처음부터 다시 모은다."""
+        """프레임 하나. 이어지는(되감김을 편) 카메라 시각 ms 를 돌려준다. 번호가 되돌아가면 처음부터 다시 모은다.
+        같은 번호가 한 번 더 오면 무시한다 (실측 2026-12-02: SDK 가 같은 컬러 프레임을 다시 넘겨준다)."""
         with self._lock:
-            if self._rows and number <= self._rows[-1][0]:
+            if self._rows and number == self._rows[-1][0]:
+                self.dups += 1
+                return self._rows[-1][1]
+            if self._rows and number < self._rows[-1][0]:
                 self._rows.clear(); self._raw = None; self._wraps = 0
                 self.error = f"프레임 번호가 되돌아감 ({number})"
             if self._raw is not None and device_ms < self._raw - WRAP_MS / 2:

@@ -55,6 +55,7 @@ class Capture:
                     warm.WHITE_BALANCE=self.cfg.get('white_balance','lock')   # "lock" · 숫자(K) · "auto"
                     warm.AE_PRIORITY=bool(self.cfg.get('auto_exposure_priority',False))   # False = 노출 우선 끔 (fps 고정)
                     warm.FRAME_CLOCK=str(self.cfg.get('frame_clock','counter'))   # 카메라를 열기 전에 정한다
+                    warm.ALIGN_PROCESS=bool(self.cfg.get('align_process',True))   # depth 정렬을 카메라별 별도 프로세스에서 (False = 예전 방식)
                     self.preview=WarmCameraService.get()
                     if warm.FRAME_CLOCK=='counter' and self.cfg.get('shutter_align'): self.executor.submit(self._align_shutter)
                 self._preview_thread=threading.Thread(target=open_cameras,daemon=True,name='warm-open'); self._preview_thread.start()

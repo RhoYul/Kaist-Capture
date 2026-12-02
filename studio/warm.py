@@ -123,6 +123,63 @@ def _arrival(frames, now: float) -> float:
     return now
 
 
+# ── 진단 로그 (2026-12-02 · 녹화 시작 후 몇 초 동안의 프레임 누락 원인 확인용 · 녹화 동작은 바꾸지 않는다) ──
+# 녹화마다 runtime-real/capture/diag/<에피소드>/ 에 카메라별 프레임 도착 · 처리 기록과 CPU 사용률을 남긴다 (NAS 로는 가지 않는다).
+DIAG = True
+
+# depth → 컬러 정렬을 카메라별 별도 프로세스에서 (studio/align_proc.py). False = 예전처럼 같은 프로세스에서.
+ALIGN_PROCESS = True
+ALIGN_CHECK = 3          # 녹화마다 처음 이만큼은 같은 프로세스로도 정렬해 결과가 똑같은지 본다 (다르면 그 카메라는 예전 방식으로)
+
+
+def _fmeta(fr):
+    """(카메라 프레임 번호, SDK 도착 시각 epoch 초). 못 읽으면 빈 값."""
+    num = toa = ""
+    try: num = int(fr.get_frame_number())
+    except Exception: pass
+    try:
+        if _TOA is not None and fr.supports_frame_metadata(_TOA):
+            toa = fr.get_frame_metadata(_TOA) / 1000.0
+    except Exception: pass
+    return num, toa
+
+
+class _CpuSampler:
+    """0.1초마다 PC 전체 CPU 사용률 · 이 프로세스 CPU (코어 1개 = 100%)."""
+
+    def __init__(self) -> None:
+        self.rows: List[tuple] = []
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True, name="warm-diag-cpu")
+        self._t.start()
+
+    def _run(self) -> None:
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32
+            ft = lambda: wintypes.FILETIME()
+            v = lambda f: (f.dwHighDateTime << 32) | f.dwLowDateTime
+            proc = k32.GetCurrentProcess()
+            def read():
+                i, k, u = ft(), ft(), ft(); c, e, pk, pu = ft(), ft(), ft(), ft()
+                k32.GetSystemTimes(ctypes.byref(i), ctypes.byref(k), ctypes.byref(u))
+                k32.GetProcessTimes(proc, ctypes.byref(c), ctypes.byref(e), ctypes.byref(pk), ctypes.byref(pu))
+                return time.time(), v(i), v(k) + v(u), v(pk) + v(pu)
+            prev = read()
+            while not self._stop.wait(0.1) and len(self.rows) < 3000:   # 5분이면 스스로 멈춘다 (stop 이 안 불려도)
+                cur = read(); tot = cur[2] - prev[2]; wall = (cur[0] - prev[0]) * 1e7
+                if tot > 0 and wall > 0:
+                    self.rows.append((cur[0], round(100.0 * (1 - (cur[1] - prev[1]) / tot), 1), round(100.0 * (cur[3] - prev[3]) / wall, 1)))
+                prev = cur
+        except Exception as e:
+            logger.warning(f"[warm] 진단 CPU 기록 실패: {e}")
+
+    def stop(self) -> List[tuple]:
+        self._stop.set(); self._t.join(1.0)
+        return list(self.rows)
+
+
 def configure(width: int, height: int, fps: int) -> None:
     """촬영 해상도 · FPS 를 정한다 (카메라를 열기 전에). 원본 쓰기 스레드(_write_loop)도 같은 상수로 mp4 크기를 정하므로
     원본 모듈의 상수를 실행 중에 바꾼다 — 스트림 · mp4 · intrinsics 가 항상 같은 해상도가 된다."""
@@ -211,8 +268,10 @@ class _Recording:
 
     def __init__(self, serial: str, out_dir: Path, cam_name: str, intr: dict, go_at: float, raw_max: int = 0,
                  grid: Optional[_Grid] = None, rec_at: Optional[float] = None, preroll_dir: Optional[Path] = None,
-                 clock: Optional[shutter.CameraClock] = None) -> None:
+                 clock: Optional[shutter.CameraClock] = None, aligner=None) -> None:
         self.rec = rv.RealSenseRecorder(serial)
+        self.aligner = aligner    # 별도 프로세스 정렬 (align_proc.AlignProcess) — 없거나 고장이면 같은 프로세스에서 정렬
+        self.align_remote = self.align_inline = self.align_checked = self.align_mismatch = 0
         self.cam_name = cam_name
         self.go_at = go_at
         # 프리롤 (카운트다운): go_at ~ rec_at 사이 프레임은 실제 녹화와 같은 길(붙잡기 · 정렬 · 복사 · mp4 · npy 쓰기)로 처리하되
@@ -244,6 +303,8 @@ class _Recording:
         self.frame_idx = 0
         self.dropped = 0          # 처리 큐가 가득 차 버린 프레임 (정상이면 0)
         self.missing = 0          # 카메라가 만들었지만 받지 못한 프레임 (하드웨어 시각 간격으로 계산 · 정상이면 0)
+        self.dups = 0             # 같은 번호로 한 번 더 온 프레임 (건너뜀 · 진단용)
+        self.diag: List[tuple] = []   # 진단 로그 (DIAG): (PC 시각, 종류, 컬러 번호, 컬러 도착, depth 번호, depth 도착, 처리 대기 수)
         self._last_hw: Optional[float] = None
         self.closing = False      # 더 받지 않음 (남은 프레임은 처리 중)
         self.done = False         # 처리 · 쓰기 큐 넣기까지 끝남
@@ -285,6 +346,7 @@ class _Recording:
         host_t = _arrival(frames, time.time())   # 꺼낸 시각이 아니라 도착한 시각
         if self.closing or host_t < self.go_at:
             return
+        self.note("set", frames)
         if self.stop_at is not None and host_t >= self.stop_at:
             self.close(); return
         self._align = align
@@ -302,6 +364,27 @@ class _Recording:
                 return
             self.dropped += 1
             logger.warning(f"{self.rec.serial}: 처리 큐 가득 참 — 프레임 드롭 (총 {self.dropped})")
+
+    def note(self, kind: str, frames=None, single=None) -> None:
+        """진단 로그 한 줄 (DIAG). 실패해도 녹화에는 영향 없음."""
+        if not DIAG or (self.closing and kind != "proc") or len(self.diag) > 20000:
+            return
+        try:
+            now = time.time(); q = self._raw.qsize()
+            if single is not None:                       # 묶음이 아닌 낱장 (SDK 가 짝을 못 지어 따로 보낸 프레임 · 지금은 버려진다)
+                try: kind = "loose:" + single.get_profile().stream_name()
+                except Exception: kind = "loose"
+                n, t = _fmeta(single)
+                self.diag.append((now, kind, n, t, "", "", q))
+            elif kind == "proc":                         # 처리 스레드가 꺼낸 시각 (frames = 카메라 번호)
+                self.diag.append((now, kind, frames, "", "", "", q))
+            else:
+                c = frames.get_color_frame(); d = frames.get_depth_frame()
+                cn, ct = _fmeta(c) if c else ("", "")
+                dn, dt = _fmeta(d) if d else ("", "")
+                self.diag.append((now, kind, cn, ct, dn, dt, q))
+        except Exception:
+            pass
 
     def close(self, error: Optional[str] = None) -> None:
         """더 이상 프레임을 받지 않는다. 처리 스레드가 남은 프레임을 마저 처리하고 쓰기를 끝낸다."""
@@ -325,6 +408,8 @@ class _Recording:
                 if item is None:
                     break
                 frames, host_t, stamp = item
+                if DIAG:
+                    self.note("proc", stamp[0] if isinstance(stamp, tuple) else "")
                 if host_t < self.rec_at:
                     self._warm(frames, host_t, slot_ms)
                     continue
@@ -337,10 +422,10 @@ class _Recording:
                     if self.grid.total is not None and slot >= self.grid.total:
                         self.closing = True        # 정해진 장수를 다 채움 → 더 받지 않는다
                         break
-                frames = self._align.process(frames)
-                color = frames.get_color_frame(); depth = frames.get_depth_frame()
-                if not color or not depth:
+                got = self._images(frames, np)
+                if got is None:
                     continue
+                color, color_img, depth_img = got
                 if not self._intr_written:
                     self._write_intrinsics(color)
                 if self.clock is None:
@@ -353,8 +438,6 @@ class _Recording:
                     num, hw_ts = stamp[0], stamp[1] + self._offset     # 카메라 시각을 PC 시각으로
                     if self._last_num is not None: self.missing += num - self._last_num - 1
                     self._last_num = num
-                color_img = np.asanyarray(color.get_data()).copy()
-                depth_img = np.asanyarray(depth.get_data()).copy()
                 cur = (color_img, depth_img, hw_ts, host_t); cur_num = num
                 if slot is None:
                     slot = self.frame_idx
@@ -382,20 +465,52 @@ class _Recording:
     def _warm(self, frames, host_t: float, slot_ms: float) -> None:
         """프리롤 프레임: 실제 녹화와 같은 정렬 · 복사 · 쓰기를 프리롤 폴더에 한다 (나중에 지운다)."""
         import numpy as np
-        frames = self._align.process(frames)
-        color = frames.get_color_frame(); depth = frames.get_depth_frame()
-        if not color or not depth:
+        got = self._images(frames, np)
+        if got is None:
             return
+        color, color_img, depth_img = got
         hw_ts = color.get_timestamp()
         if self._pre_last_hw is not None:
             gap = int(round((hw_ts - self._pre_last_hw) / slot_ms))
             if gap > 1: self.pre_missing += gap - 1
         self._pre_last_hw = hw_ts
-        color_img = np.asanyarray(color.get_data()).copy()
-        depth_img = np.asanyarray(depth.get_data()).copy()
         if self._pre is not None:
             self._pre._frame_queue.put((self.warmed, color_img, depth_img, hw_ts, host_t), timeout=60)
         self.warmed += 1
+
+    def _images(self, frames, np):
+        """정렬된 (컬러 프레임, 컬러 배열, depth 배열). 컬러나 depth 가 없는 묶음이면 None.
+        별도 프로세스 정렬을 먼저 쓰고, 처음 ALIGN_CHECK 장은 같은 프로세스 정렬과 비교한다. 다르거나 고장이면 같은 프로세스에서."""
+        al = self.aligner
+        if al is not None and al.ok:
+            color = frames.get_color_frame(); depth = frames.get_depth_frame()
+            if not color or not depth:
+                return None
+            try:
+                d_img = al.process(np.asanyarray(depth.get_data()))
+            except Exception as e:
+                al.fail(str(e))
+                logger.warning(f"[warm] {self.cam_name} 정렬 프로세스 오류 — 같은 프로세스 정렬로 계속: {e}")
+            else:
+                c_img = np.asanyarray(color.get_data()).copy()    # 컬러는 정렬해도 바뀌지 않는다
+                if self.align_checked < ALIGN_CHECK:
+                    self.align_checked += 1
+                    ref = self._align.process(frames)
+                    rc, rd = ref.get_color_frame(), ref.get_depth_frame()
+                    if not (np.array_equal(np.asanyarray(rd.get_data()), d_img) and np.array_equal(np.asanyarray(rc.get_data()), c_img)):
+                        self.align_mismatch += 1
+                        al.fail("같은 프로세스 정렬과 결과가 다름")
+                        logger.error(f"[warm] {self.cam_name} 정렬 프로세스 결과가 같은 프로세스 정렬과 다름 — 이 카메라는 같은 프로세스 정렬로 바꿈")
+                        self.align_inline += 1
+                        return rc, np.asanyarray(rc.get_data()).copy(), np.asanyarray(rd.get_data()).copy()
+                self.align_remote += 1
+                return color, c_img, d_img
+        frames = self._align.process(frames)
+        color = frames.get_color_frame(); depth = frames.get_depth_frame()
+        if not color or not depth:
+            return None
+        self.align_inline += 1
+        return color, np.asanyarray(color.get_data()).copy(), np.asanyarray(depth.get_data()).copy()
 
     def _end_preroll(self) -> None:
         """프리롤 쓰기 스레드에 종료 신호 (녹화 첫 프레임 · 녹화 종료 때 한 번)."""
@@ -424,7 +539,11 @@ class _Recording:
             t = dev + self._offset
             self.grid.report(self.cam_name, t)
             self._num0, self._slot0 = num, int(round((t - self.grid.wait()) / self.grid.period))
-        elif num <= self._last_seen:
+        elif num == self._last_seen:
+            # 같은 프레임이 한 번 더 왔다 (실측 2026-12-02 · SDK 가 다시 넘겨줌) → 이미 쓴 프레임이므로 건너뛴다
+            self.dups += 1
+            return None
+        elif num < self._last_seen:
             raise RuntimeError(f"카메라 프레임 번호가 되돌아감 ({self._last_seen} → {num})")
         self._last_seen = num
         k = self._slot0 + num - self._num0
@@ -496,8 +615,12 @@ class _Recording:
                     self.rec._capture_error = f"녹화 처리 오류: {e}"
         if self.warmed:
             logger.warning(f"{self.rec.serial}({self.cam_name}): 프리롤 {self.warmed}프레임 처리 · 프리롤 중 받지 못함 {self.pre_missing}")
-        if self.dropped or self.missing or self.filled:
-            logger.warning(f"{self.rec.serial}({self.cam_name}): {self.frame_idx}프레임 저장 · 받지 못함 {self.missing} · 채움 {self.filled} · 처리 큐 드롭 {self.dropped}")
+        if self.aligner is not None:
+            logger.warning(f"{self.rec.serial}({self.cam_name}): 정렬 — 별도 프로세스 {self.align_remote}장 · 같은 프로세스 {self.align_inline}장 · "
+                           f"비교 {self.align_checked}장 중 다름 {self.align_mismatch}"
+                           + (f" · 정렬 프로세스 사용 안 함: {self.aligner.broken}" if getattr(self.aligner, "broken", "") else ""))
+        if self.dropped or self.missing or self.filled or self.dups:
+            logger.warning(f"{self.rec.serial}({self.cam_name}): {self.frame_idx}프레임 저장 · 받지 못함 {self.missing} · 채움 {self.filled} · 처리 큐 드롭 {self.dropped} · 중복 건너뜀 {self.dups}")
         self.rec._frame_queue.put(None)   # 원본과 같은 종료 신호 → 쓰기 스레드가 큐를 비우고 끝난다
         self.done = True
 
@@ -534,6 +657,7 @@ class WarmCamera:
         self.clock = shutter.CameraClock()   # 카메라 시계 (frame_clock=counter 일 때만 모은다)
         self._reopen = threading.Event()     # 셔터 시점을 다시 잡으려고 스트림을 닫았다 여는 요청
         self.opened = 0                      # 지금까지 연 횟수
+        self.aligner = None                  # 별도 프로세스 정렬 (ALIGN_PROCESS) — 카메라를 열 때 만든다
 
     # ── 열기 · 루프 ──
     def open(self):
@@ -570,10 +694,31 @@ class WarmCamera:
                         raise RuntimeError("global time 을 끄지 못함")
             color_notes += " · global time 끔"
         self.clock.reset(); self.opened += 1
+        if ALIGN_PROCESS:
+            try: self._ensure_aligner(rs, profile, depth_scale)
+            except Exception as e: logger.warning(f"[warm] {self.camera_id} 정렬 프로세스를 만들지 못함 — 같은 프로세스에서 정렬: {e}")
         logger.warning(f"[warm] {self.camera_id} ({self.serial}) 열림 {ci.width}x{ci.height}@{rv.COLOR_FPS} · "
                        + (f"SDK 버퍼 {SDK_QUEUE}장" if self._fq is not None else "SDK 버퍼 없음 (예전 방식)")
                        + (" · " + color_notes if color_notes else ""))
         return pipeline, align
+
+    def _ensure_aligner(self, rs, profile, depth_scale: float) -> None:
+        """이 카메라의 보정값으로 정렬 프로세스를 준비한다 (보정값이 같고 멀쩡하면 다시 열어도 그대로 쓴다)."""
+        from . import align_proc
+        cal = align_proc.calib_from(profile.get_stream(rs.stream.depth).as_video_stream_profile(),
+                                    profile.get_stream(rs.stream.color).as_video_stream_profile(), depth_scale)
+        old = self.aligner
+        if old is not None and old.calib == cal and not old.broken:
+            return
+        if old is not None and self._recording is None:
+            old.close()
+        self.aligner = align_proc.AlignProcess(cal, self.camera_id)
+
+    def close_aligner(self) -> None:
+        a, self.aligner = self.aligner, None
+        if a is not None:
+            try: a.close()
+            except Exception: pass
 
     def _start(self, rs, pipeline, config):
         """스트림 시작. SDK 버퍼(rs.frame_queue)로 받는 방식을 먼저 쓰고, 안 되면 예전 방식(wait_for_frames)으로 연다."""
@@ -608,6 +753,9 @@ class WarmCamera:
             return pipeline.wait_for_frames(timeout_ms=1000)
         f = self._fq.wait_for_frame(1000)   # timeout ms
         if not f.is_frameset():
+            rec = self._recording
+            if rec is not None and DIAG:
+                rec.note("loose", single=f)
             self._loose += 1
             if self._loose > 90:
                 # 묶음(frameset)이 오지 않는 SDK → 예전 방식으로 다시 연다
@@ -831,6 +979,7 @@ class WarmCameraService:
                 if serials and serials != [c.serial for c in cams]:
                     for c in cams: c.stop()
                     time.sleep(1.5)               # 이전 파이프라인이 닫힐 시간
+                    for c in cams: c.close_aligner()
                     self._build(serials)
             except Exception:
                 logger.exception("[warm] 카메라 다시 찾기 실패")
@@ -874,7 +1023,8 @@ class WarmCameraService:
         logger.warning(f"[warm] 종료: 카메라 {len(cams)}대 닫는 중")
         for c in cams: c.stop()
         for c in cams: c.join(6.0)
-        left = [c.camera_id for c in cams if c._thread and c._thread.is_alive()]
+        for c in cams: c.close_aligner()
+        left =[c.camera_id for c in cams if c._thread and c._thread.is_alive()]
         logger.warning(f"[warm] 종료: {'모두 닫힘' if not left else '안 닫힌 카메라 ' + ', '.join(left)} ({time.time() - t0:.1f}초)")
 
     def list_cameras(self) -> List[dict]:
@@ -960,12 +1110,40 @@ class WarmSession:
         for c in cams:
             r = _Recording(c.serial, out_dir, c.camera_id, c._intr, go_at, raw_max, self._grid,
                            rec_at=self.rec_at, preroll_dir=self._preroll_dir,
-                           clock=c.clock if FRAME_CLOCK == "counter" else None)
+                           clock=c.clock if FRAME_CLOCK == "counter" else None,
+                           aligner=getattr(c, "aligner", None) if ALIGN_PROCESS else None)
             self._recordings[c.camera_id] = r
             self._recorders.append(r.rec)
+        # episodes/<에피소드> 일 때만 (그 밖의 폴더 — 시험 등 — 에는 쓰지 않는다)
+        self._diag_dir = out_dir.parent.parent / "diag" / out_dir.name if DIAG and out_dir.parent.name == "episodes" else None
+        self._cpu = _CpuSampler() if DIAG else None
         for c in cams:
             c._recording = self._recordings[c.camera_id]
         return [c.camera_id for c in cams]
+
+    def _write_diag(self) -> None:
+        """진단 로그를 파일로 (실패해도 녹화 결과에는 영향 없음)."""
+        cpu = self._cpu.stop() if getattr(self, "_cpu", None) else []
+        self._cpu = None
+        d = getattr(self, "_diag_dir", None)
+        if d is None:
+            return
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            f = lambda x: f"{x:.6f}" if isinstance(x, float) else str(x)
+            for name, r in self._recordings.items():
+                lines = ["pc_time,kind,color_num,color_arrival,depth_num,depth_arrival,raw_queue"]
+                lines += [",".join(f(x) for x in row) for row in r.diag]
+                (d / f"{name}.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+                meta = dict(go_at=r.go_at, rec_at=r.rec_at, first_at=r.first_at, stop_at=r.stop_at, frames=r.frame_idx,
+                            missing=r.missing, filled=r.filled, dropped=r.dropped, dups=r.dups, warmed=r.warmed,
+                            pre_missing=r.pre_missing, num0=r._num0, error=r.rec._capture_error or r.rec._writer_error or "",
+                            align_remote=r.align_remote, align_inline=r.align_inline, align_checked=r.align_checked,
+                            align_mismatch=r.align_mismatch, align_broken=getattr(r.aligner, "broken", "") if r.aligner is not None else "no process")
+                (d / f"{name}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+            (d / "cpu.csv").write_text("pc_time,system_cpu_pct,process_cpu_pct\n" + "\n".join(f"{t:.3f},{a},{b}" for t, a, b in cpu) + "\n", encoding="utf-8")
+        except Exception as e:
+            logger.warning(f"[warm] 진단 로그 저장 실패: {e}")
 
     def get_live_status(self) -> Dict[str, int]:
         total = self._grid.total if self._grid else None
@@ -1032,6 +1210,7 @@ class WarmSession:
             error = r.rec._capture_error or r.rec._writer_error
             results[name] = {"error": f"{r.rec.serial}: {error}"} if error else dict(r.rec._out, missing=r.missing, dropped=r.dropped, filled=r.filled,
                                                                                     preroll_frames=r.warmed, preroll_missing=r.pre_missing)
+        self._write_diag()
         self._cleanup_preroll([r.pre_rec for r in self._recordings.values() if r.pre_rec is not None])
         self._recordings = {}
         return results
