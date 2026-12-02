@@ -8,7 +8,7 @@ from studio import align_proc, warm
 W, H = 848, 480
 
 
-def software_camera(depth_units=0.001):
+def software_camera(depth_units=0.001, color_fx=429.12, color_fy=428.53):
     """D455 와 비슷한 보정값의 가짜 카메라 (컬러는 inverse brown conrady 왜곡). 같은 프로세스 정렬의 기준을 만든다."""
     import pyrealsense2 as rs
     dev = rs.software_device()
@@ -18,7 +18,7 @@ def software_camera(depth_units=0.001):
         s = rs.video_stream(); s.type, s.index, s.uid, s.width, s.height, s.fps, s.bpp, s.fmt, s.intrinsics = t, 0, uid, W, H, 30, bpp, fmt, ii; return s
     ds, cs = dev.add_sensor("Depth"), dev.add_sensor("Color")
     dp = ds.add_video_stream(vs(rs.stream.depth, rs.format.z16, 2, 0, intr(421.37, 421.37, 423.81, 240.67, rs.distortion.brown_conrady, [0, 0, 0, 0, 0])))
-    cp = cs.add_video_stream(vs(rs.stream.color, rs.format.bgr8, 3, 1, intr(429.12, 428.53, 427.94, 246.31, rs.distortion.inverse_brown_conrady,
+    cp = cs.add_video_stream(vs(rs.stream.color, rs.format.bgr8, 3, 1, intr(color_fx, color_fy, 427.94, 246.31, rs.distortion.inverse_brown_conrady,
                                                                          [-0.0553, 0.0638, -0.00079, 0.00061, -0.0203])))
     ds.add_read_only_option(rs.option.depth_units, depth_units)
     ext = rs.extrinsics(); ext.rotation = [0.99998, -0.00512, 0.00297, 0.00513, 0.99998, -0.00271, -0.00296, 0.00272, 0.99999]
@@ -66,6 +66,22 @@ class SameResultTests(unittest.TestCase):
         finally:
             ap.close()
 
+    def test_follows_color_intrinsics_that_change_while_running(self):
+        # 실측 2026-12-02: 카메라가 데워지며 컬러 fx · fy 가 0.2~0.5 px 바뀐다 (SDK 가 프레임마다 고친 값을 준다)
+        _, _, cal_old, keep1 = software_camera()
+        frameset, align, cal_new, keep2 = software_camera(color_fx=429.12 + 0.4654, color_fy=428.53 + 0.4638)
+        ap = align_proc.AlignProcess(cal_old, "t")
+        try:
+            self.assertTrue(ap.wait_ready(20))
+            depth, color = scene(1, np.random.default_rng(3))
+            ref = np.asanyarray(align.process(frameset(depth, color)).get_depth_frame().get_data())
+            self.assertFalse(np.array_equal(ap.process(depth), ref))           # 옛 값으로는 다르다
+            ap.update(cal_new)
+            self.assertEqual(ap.calib, cal_new)
+            self.assertTrue(np.array_equal(ap.process(depth), ref))            # 새 값을 넘기면 같다
+        finally:
+            ap.close()
+
     def test_calibration_survives_json(self):
         import json
         _, _, calib, keep = software_camera()
@@ -106,11 +122,13 @@ class _Shift:
         self.calls += 1; g = _Frames(0); g.c = f.c; g.d = _Img(f.d.arr + 1000); return g
 
 class _Remote:
-    def __init__(self, delta=1000, error=None): self.delta, self.error, self.ok, self.calls, self.broken = delta, error, True, 0, ""
+    def __init__(self, delta=1000, error=None):
+        self.delta, self.error, self.ok, self.calls, self.broken, self.calib, self.updates = delta, error, True, 0, "", {"color": {"fx": 1.0}}, []
     def process(self, depth):
         self.calls += 1
         if self.error: raise RuntimeError(self.error)
         return depth + self.delta
+    def update(self, calib): self.updates.append(calib); self.calib = calib
     def fail(self, reason): self.ok, self.broken = False, reason
 
 INTR = {"serial": "S1", "camera_name": "cam_1", "depth_scale": 0.001, "color_intrinsics": {}, "aligned_to": "color", "color_fps": 30, "depth_fps": 30}
@@ -155,6 +173,14 @@ class RecordingTests(unittest.TestCase):
         self.assertFalse(r.rec._capture_error)
         self.assertEqual(r.rec._out["frame_count"], 12); self.assertEqual(r.align_inline, 12); self.assertFalse(remote.ok)
         self.assertEqual(int(self.depth(11)[0, 0]), 1511)
+
+    def test_new_intrinsics_of_a_frame_are_sent_before_aligning(self):
+        remote = _Remote(); seq = iter([{"color": {"fx": 1.0}}] * 5 + [{"color": {"fx": 1.5}}] * 20)
+        with patch.object(warm._Recording, "_frame_calib", lambda self, d, c: next(seq)):
+            r, align = self.record(remote)
+        self.assertFalse(r.rec._capture_error)
+        self.assertEqual(remote.updates, [{"color": {"fx": 1.5}}]); self.assertEqual(r.align_updates, 1)
+        self.assertEqual((r.align_remote, r.align_mismatch), (12, 0))
 
     def test_without_process_nothing_changes(self):
         r, align = self.record(None)

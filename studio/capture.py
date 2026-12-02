@@ -78,6 +78,13 @@ class Capture:
         if self.cfg['demo'] or self.cfg.get('frame_clock')!='counter': return None
         width=self.preview.shutter_spread()
         if width is None: raise ValueError('카메라 시각을 아직 재지 못했습니다. 몇 초 뒤 다시 누르세요 (계속되면 RealSense 메타데이터 등록 확인)')
+        unstable=getattr(self.preview,'unstable_cameras',None)
+        slow=unstable() if unstable else []
+        if slow:
+            # 느리게 도는 카메라 (초당 29장 등) — 맞추기가 켜져 있으면 뒤에서 그 카메라를 다시 켜서 푼다
+            if self.cfg.get('shutter_align'): self.executor.submit(self._align_shutter)
+            raise ValueError(f"카메라 안정화 중 ({', '.join(slow)} 프레임 간격이 정상이 아님)"
+                             +(' — 자동으로 다시 켜는 중이니 잠시 뒤 다시 누르세요' if self.cfg.get('shutter_align') else ' — 잠시 뒤 다시 누르세요'))
         if width>float(self.cfg['shutter_block_ms']):
             if self.cfg.get('shutter_align'): self.executor.submit(self._align_shutter)
             raise ValueError(f"4대 셔터 시차 {width:.1f}ms — {float(self.cfg['shutter_block_ms']):g}ms 를 넘어 녹화하지 않습니다"

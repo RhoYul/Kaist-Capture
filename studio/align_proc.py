@@ -92,6 +92,25 @@ class AlignProcess:
                 self.fail("정렬 실패: " + (line or b"").decode("utf-8", "replace").strip()[2:]); raise RuntimeError(self.broken)
             return self._dout.copy()
 
+    def update(self, calib: dict) -> None:
+        """보정값이 바뀌었다 (실측 2026-12-02: 카메라가 데워지며 SDK 가 컬러 fx · fy 를 0.2~0.5 px 고친다). 정렬 프로세스가 새 값으로 다시 준비한다."""
+        with self._lock:
+            if self.broken:
+                raise RuntimeError(self.broken)
+            d, c = calib["depth"], calib["color"]
+            if (d["height"], d["width"]) != self._din_shape or (c["height"], c["width"]) != self._dout_shape:
+                raise ValueError("해상도가 바뀜 — 정렬 프로세스를 다시 만들어야 함")
+            try:
+                self._proc.stdin.write(b"C " + json.dumps(calib).encode() + b"\n"); self._proc.stdin.flush()
+                line = self._lines.get(timeout=TIMEOUT_S * 2)
+            except queue.Empty:
+                self.fail("보정값 바꾸기 응답 없음"); raise RuntimeError(self.broken)
+            except OSError as e:
+                self.fail(f"정렬 프로세스에 보내지 못함: {e}"); raise RuntimeError(self.broken)
+            if line is None or not line.startswith(b"K"):
+                self.fail("보정값 바꾸기 실패: " + (line or b"").decode("utf-8", "replace").strip()[2:]); raise RuntimeError(self.broken)
+            self.calib = calib
+
     def fail(self, reason: str) -> None:
         """이 프로세스를 더 쓰지 않는다 (응답이 어긋났을 수 있으므로 끝낸다)."""
         self.broken = self.broken or reason
@@ -127,21 +146,30 @@ def _serve(in_name: str, out_name: str) -> None:
         s = rs.video_stream(); s.type, s.index, s.uid, s.width, s.height, s.fps, s.bpp, s.fmt = kind, 0, uid, x["width"], x["height"], x["fps"], bpp, fmt
         s.intrinsics = intr(x); return s
 
-    dev = rs.software_device()
-    ds, cs = dev.add_sensor("Depth"), dev.add_sensor("Color")
-    dp = ds.add_video_stream(stream(rs.stream.depth, rs.format.z16, 2, 0, d))
-    cp = cs.add_video_stream(stream(rs.stream.color, rs.format.bgr8, 3, 1, c))
-    ds.add_read_only_option(rs.option.depth_units, cal["depth_units"])
-    ext = rs.extrinsics(); ext.rotation = cal["rotation"]; ext.translation = cal["translation"]
-    dp.register_extrinsics_to(cp, ext)
-    qd, qc = rs.frame_queue(2, True), rs.frame_queue(2, True)
-    ds.open(dp); cs.open(cp); ds.start(qd); cs.start(qc)
-    # 동기화기(syncer)는 다음 프레임이 와야 묶음을 내보낸다 → 두 프레임을 바로 묶는다
-    pair = {}
-    pb = rs.processing_block(lambda f, src: src.frame_ready(src.allocate_composite_frame([f, pair["color"]])))
-    q_out = rs.frame_queue(2, True); pb.start(q_out)
-    align = rs.align(rs.stream.color)
+    def build(cal):
+        """보정값으로 가짜 카메라 · 묶음 만들기 · 정렬을 준비한다 (보정값이 바뀌면 새로 만든다)."""
+        d, c = cal["depth"], cal["color"]
+        dev = rs.software_device()
+        ds, cs = dev.add_sensor("Depth"), dev.add_sensor("Color")
+        dp = ds.add_video_stream(stream(rs.stream.depth, rs.format.z16, 2, 0, d))
+        cp = cs.add_video_stream(stream(rs.stream.color, rs.format.bgr8, 3, 1, c))
+        ds.add_read_only_option(rs.option.depth_units, cal["depth_units"])
+        ext = rs.extrinsics(); ext.rotation = cal["rotation"]; ext.translation = cal["translation"]
+        dp.register_extrinsics_to(cp, ext)
+        qd, qc = rs.frame_queue(2, True), rs.frame_queue(2, True)
+        ds.open(dp); cs.open(cp); ds.start(qd); cs.start(qc)
+        # 동기화기(syncer)는 다음 프레임이 와야 묶음을 내보낸다 → 두 프레임을 바로 묶는다
+        pair = {}
+        pb = rs.processing_block(lambda f, src: src.frame_ready(src.allocate_composite_frame([f, pair["color"]])))
+        q_out = rs.frame_queue(2, True); pb.start(q_out)
+        return dict(dev=dev, ds=ds, cs=cs, dp=dp, cp=cp, qd=qd, qc=qc, pair=pair, pb=pb, q_out=q_out, align=rs.align(rs.stream.color), d=d, c=c)
 
+    def close(k):
+        for s in (k["ds"], k["cs"]):
+            try: s.stop(); s.close()
+            except Exception: pass
+
+    k = build(cal)
     shm_in, shm_out = shared_memory.SharedMemory(name=in_name), shared_memory.SharedMemory(name=out_name)
     din = np.ndarray((d["height"], d["width"]), np.uint16, buffer=shm_in.buf)
     dout = np.ndarray((c["height"], c["width"]), np.uint16, buffer=shm_out.buf)
@@ -155,17 +183,21 @@ def _serve(in_name: str, out_name: str) -> None:
 
     out.write(b"R\n"); out.flush()
     for line in sys.stdin.buffer:
-        if line.strip() != b"F":
-            break
         try:
+            if line.startswith(b"C "):                   # 보정값 바꾸기
+                new = build(json.loads(line[2:]))
+                close(k); k = new
+                out.write(b"K\n"); out.flush(); continue
+            if line.strip() != b"F":
+                break
             n += 1
             np.copyto(depth, din)
-            push(ds, dp, depth, 2, d); push(cs, cp, color, 3, c)
-            df, cf = qd.wait_for_frame(1000), qc.wait_for_frame(1000)
-            pair["color"] = cf
-            pb.invoke(df)
-            fs = q_out.wait_for_frame(1000).as_frameset()
-            res = np.asanyarray(align.process(fs).get_depth_frame().get_data())
+            push(k["ds"], k["dp"], depth, 2, k["d"]); push(k["cs"], k["cp"], color, 3, k["c"])
+            df, cf = k["qd"].wait_for_frame(1000), k["qc"].wait_for_frame(1000)
+            k["pair"]["color"] = cf
+            k["pb"].invoke(df)
+            fs = k["q_out"].wait_for_frame(1000).as_frameset()
+            res = np.asanyarray(k["align"].process(fs).get_depth_frame().get_data())
             np.copyto(dout, res)
             out.write(b"K\n")
         except Exception as e:

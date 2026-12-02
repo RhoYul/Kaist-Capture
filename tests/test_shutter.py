@@ -82,6 +82,21 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual(shutter.plan({"cam_1": 24.3, "cam_2": 29.7, "cam_3": 36.3 - P, "cam_4": 16.6}, P, 12.5), ["cam_4"])
         self.assertEqual(shutter.plan({"cam_1": 0, "cam_2": 4, "cam_3": 9, "cam_4": 2}, P, 10), [])
 
+    def test_camera_running_slow_after_restart_is_unstable(self):
+        # 실측 2026-12-02 ep_035955: cam_2 를 다시 켠 뒤 약 20초 동안 34.44ms 간격 (정상 33.35ms)
+        clocks = self.clocks({"cam_1": 0, "cam_2": 4, "cam_3": 2, "cam_4": 1}, per={"cam_2": 34.44})
+        self.assertEqual(shutter.unstable(clocks), ["cam_2"])
+        self.assertEqual(shutter.unstable(self.clocks({"cam_1": 0, "cam_2": 4, "cam_3": 2, "cam_4": 1})), [])
+        c = shutter.CameraClock()                    # 느리다가 정상으로 돌아오면 최근 간격만 본다
+        for n in range(100): c.add(n, n * 34.44, 1e12 + n * 34.44)
+        for n in range(100, 140): c.add(n, 100 * 34.44 + (n - 100) * P, 1e12 + 100 * 34.44 + (n - 100) * P)
+        self.assertAlmostEqual(c.recent_period(), P, places=6)
+
+    def test_too_few_frames_is_unstable(self):
+        c = shutter.CameraClock()
+        for n in range(10): c.add(n, n * P, 1e12 + n * P)
+        self.assertIsNone(c.recent_period()); self.assertEqual(shutter.unstable({"cam_1": c}), ["cam_1"])
+
     def test_not_ready_is_none(self):
         self.assertIsNone(shutter.spread({"cam_1": shutter.CameraClock()})); self.assertIsNone(shutter.spread({}))
 
@@ -234,6 +249,8 @@ class _FakeCam:
     def reopen(self):
         if not self.stuck: self.ph = self.rnd.random() * P
         self.fill(); self.opened += 1
+    def describe(self):
+        p = self.clock.recent_period(); return f"{self.camera_id}(간격 {p:.2f}ms)" if p else f"{self.camera_id}(간격 ?)"
 
 
 class AlignTests(unittest.TestCase):
@@ -250,6 +267,73 @@ class AlignTests(unittest.TestCase):
         s = self.service((0, 4, 9, 2)); r = s.align_shutter(10.0, 10)
         self.assertEqual((r["ok"], r["tries"], [c.opened for c in s._cameras.values()]), (True, 0, [1, 1, 1, 1]))
 
+    def test_waits_until_a_restarted_camera_runs_at_normal_speed(self):
+        s = self.service((24.3, 29.7, 3.0, 16.6))
+        slow = {}                                     # 다시 켠 카메라는 처음 두 번 채울 때까지 느리게 돈다
+        for cam in s._cameras.values():
+            orig_fill, orig_reopen = cam.fill, cam.reopen
+            def fill(cam=cam, orig=orig_fill):
+                if slow.get(cam.camera_id, 0) > 0:
+                    slow[cam.camera_id] -= 1; cam.clock.reset()
+                    for n in range(90): cam.clock.add(n, n * 34.44, 1.796e12 + cam.ph + n * 34.44 + 3)
+                else:
+                    orig()
+            def reopen(cam=cam, orig=orig_reopen):
+                slow[cam.camera_id] = 2; orig()
+            cam.fill, cam.reopen = fill, reopen
+        checks = []
+        real = shutter.unstable
+        def spy(clocks, *a, **k):
+            r = real(clocks, *a, **k); checks.append(r)
+            if r:
+                for c in s._cameras.values():
+                    if c.camera_id in r: c.fill()       # 시간이 지나면 다시 채워진다 (여기서는 확인할 때마다)
+            return r
+        with patch.object(shutter, "unstable", spy), patch.object(warm.time, "sleep", lambda x: None):
+            r = s.align_shutter(10.0, 30)
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(any(checks), "느린 카메라를 확인하지 않았다")
+        self.assertEqual(shutter.unstable({k: c.clock for k, c in s._cameras.items()}), [])
+
+    def slow_until_reopened(self, s, cid):
+        """cid 카메라는 다시 켜기 전까지 계속 초당 29장 (34.44ms) 으로 돈다 (2026-12-02 실측: 다시 켜지 않은 카메라에서도 생김)."""
+        cam = s._cameras[cid]
+        cam.clock.reset()
+        for n in range(90): cam.clock.add(n, n * 34.44, 1.796e12 + cam.ph + n * 34.44 + 3)
+        cam.describe = lambda: f"{cid}(간격 {cam.clock.recent_period():.2f}ms)"
+        return cam
+
+    def test_camera_that_stays_slow_is_reopened_without_long_wait(self):
+        s = self.service((0, 4, 9, 2)); cam = self.slow_until_reopened(s, "cam_3")
+        said = []
+        with patch.object(warm, "SLOW_WAIT_S", 0.05):
+            t = time.time(); r = s.align_shutter(10.0, 30, log=said.append)
+        self.assertLess(time.time() - t, 5)
+        self.assertGreaterEqual(cam.opened, 2)                                   # 느린 카메라를 다시 켰다
+        self.assertTrue(r["ok"], r); self.assertEqual(shutter.unstable({k: c.clock for k, c in s._cameras.items()}), [])
+        self.assertIn("cam_3 느리게 돎", said[0]); self.assertIn("34.44ms", said[0]); self.assertIn("cam_1(간격", said[0])   # 4대 상태를 같이 남긴다
+
+    def test_two_slow_two_normal_reopens_only_the_slow_ones(self):
+        # 실측 2026-12-02 15:52: cam_2 · cam_3 이 29.03fps, cam_1 · cam_4 정상 → 가운데 값 기준으로는 4대 모두 불안정으로 보여 정상 카메라를 다시 켰다
+        s = self.service((0, 4, 9, 2)); a = self.slow_until_reopened(s, "cam_2"); b = self.slow_until_reopened(s, "cam_3")
+        self.assertEqual(sorted(s.unstable_cameras()), ["cam_2", "cam_3"])
+        with patch.object(warm, "SLOW_WAIT_S", 0.05):
+            r = s.align_shutter(10.0, 30, log=lambda m: None)
+        self.assertTrue(r["ok"], r); self.assertGreaterEqual(a.opened, 2); self.assertGreaterEqual(b.opened, 2)
+        self.assertEqual(s.unstable_cameras(), [])
+
+    def test_slow_camera_that_never_recovers_reports_the_state(self):
+        s = self.service((0, 4, 9, 2)); cam = self.slow_until_reopened(s, "cam_2")
+        orig_fill = cam.fill
+        def fill():
+            cam.clock.reset()
+            for n in range(90): cam.clock.add(n, n * 34.44, 1.796e12 + n * 34.44 + 3)
+        cam.fill = fill
+        with patch.object(warm, "SLOW_WAIT_S", 0.05):
+            r = s.align_shutter(10.0, 3, log=lambda m: None)
+        self.assertFalse(r["ok"]); self.assertIn("cam_2 프레임 간격이 정상으로 돌아오지 않음", r["reason"]); self.assertIn("34.44ms", r["reason"])
+        self.assertEqual(cam.opened, 4); self.assertIsNone(r.get("spread_ms"))
+
     def test_gives_up_when_the_phase_does_not_move(self):
         r = self.service((0, 12, 24, 5), stuck=True).align_shutter(10.0, 4)
         self.assertFalse(r["ok"]); self.assertEqual(len(r["history"]), 5); self.assertIn("4번", r["reason"])
@@ -257,10 +341,19 @@ class AlignTests(unittest.TestCase):
 
 class GateTests(unittest.TestCase):
     """녹화 전 차단 (studio.capture)."""
-    def capture(self, width, **cfg):
+    def capture(self, width, unstable=(), **cfg):
         from studio.capture import Capture
-        c = Capture.__new__(Capture); c.cfg = dict(demo=False, frame_clock="counter", shutter_block_ms=12.0, shutter_align=False, **cfg)
-        c.preview = type("P", (), {"shutter_spread": lambda s: width})(); return c
+        c = Capture.__new__(Capture); c.cfg = dict(demo=False, frame_clock="counter", shutter_block_ms=12.0, shutter_align=False); c.cfg.update(cfg)
+        c.preview = type("P", (), {"shutter_spread": lambda s: width, "unstable_cameras": lambda s: list(unstable)})(); return c
+
+    def test_blocks_while_a_camera_is_running_slow(self):
+        with self.assertRaisesRegex(ValueError, "cam_2"): self.capture(4.0, unstable=["cam_2"])._check_shutter()
+
+    def test_slow_camera_starts_the_fix_in_the_background(self):
+        c = self.capture(4.0, unstable=["cam_3"], shutter_align=True); jobs = []
+        c.executor = type("E", (), {"submit": lambda s, fn: jobs.append(fn)})()
+        with self.assertRaisesRegex(ValueError, "자동으로 다시 켜는 중"): c._check_shutter()
+        self.assertEqual(jobs, [c._align_shutter])
 
     def test_blocks_over_the_limit_and_when_not_measured(self):
         self.assertEqual(self.capture(9.44)._check_shutter(), 9.44)

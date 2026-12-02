@@ -14,6 +14,8 @@ from typing import Dict, List, Optional, Tuple
 WRAP_MS = 2 ** 32 / 1000.0     # 카메라 시각은 32비트 µs → 약 71.6분마다 0 으로 돌아간다
 WINDOW = 300                   # 오프셋을 정하는 최근 프레임 수 (30fps 10초)
 MIN_FRAMES = 60                # 이만큼 모이기 전에는 값을 쓰지 않는다 (30fps 2초)
+RECENT = 30                    # '지금 간격' 을 재는 최근 프레임 수 (30fps 1초)
+STEADY_MS = 0.1                # 최근 간격이 4대 가운데 값과 이만큼 넘게 다르면 아직 불안정 (정상 차이는 0.001ms 수준)
 
 
 class CameraClock:
@@ -66,6 +68,14 @@ class CameraClock:
             (n0, d0, _), (n1, d1, _) = self._rows[0], self._rows[-1]
             return (d1 - d0) / (n1 - n0)
 
+    def recent_period(self, frames: int = RECENT) -> Optional[float]:
+        """최근 frames 장의 프레임 간격 (ms, 카메라 시각 기준). 모자라면 None."""
+        with self._lock:
+            if len(self._rows) < frames:
+                return None
+            (n0, d0, _), (n1, d1, _) = self._rows[-frames], self._rows[-1]
+            return (d1 - d0) / (n1 - n0)
+
     def last(self) -> Optional[Tuple[int, float, float]]:
         """(마지막 프레임 번호, 그 프레임의 PC 시각 ms, 실제 프레임 간격 ms)."""
         off, per = self.offset(), self.period()
@@ -84,6 +94,23 @@ def phases(clocks: Dict[str, CameraClock]) -> Optional[Tuple[Dict[str, float], f
     per = sum(v[2] for v in last.values()) / len(last)
     ref = max(v[1] for v in last.values())       # epoch 값을 그대로 나누면 주기 오차가 커지므로 최근 시각을 기준으로
     return {k: (v[1] - ref) % per for k, v in last.items()}, per
+
+
+NOMINAL_TOL_MS = 0.3           # 설정 fps 의 간격(30fps = 33.33ms)과 이만큼 안이면 정상 속도 후보 (수정 발진기 오차는 0.02ms 수준)
+
+
+def unstable(clocks: Dict[str, CameraClock], tol: float = STEADY_MS, nominal: Optional[float] = None) -> List[str]:
+    """최근 간격이 정상이 아닌 카메라 (아직 1초 분량이 안 모인 카메라 포함).
+    실측 2026-12-02 ep_035955: 셔터 맞추기로 다시 켠 카메라가 약 20초 동안 34.44ms 간격 (정상 33.35ms) 으로 돌았다.
+    그동안 잰 시차는 순간값일 뿐 → 녹화 중 한 장마다 1.1ms 씩 벌어져 176ms 까지 어긋났다.
+    nominal (설정 fps 의 간격 ms) 이 있으면 그 근처 카메라들만 기준으로 삼는다 — 4대 중 2대가 느리면 가운데 값이 두 무리
+    사이에 떨어져 정상 카메라까지 불안정으로 보였다 (실측 2026-12-02 15:52: 정상 2대를 다시 켬)."""
+    per = {k: c.recent_period() for k, c in clocks.items()}
+    ok = sorted(v for v in per.values() if v is not None and (nominal is None or abs(v - nominal) <= NOMINAL_TOL_MS))
+    if not ok:
+        return list(per)
+    mid = ok[len(ok) // 2] if len(ok) % 2 else (ok[len(ok) // 2 - 1] + ok[len(ok) // 2]) / 2
+    return [k for k, v in per.items() if v is None or abs(v - mid) > tol]
 
 
 def arc(values: List[float], period: float) -> float:

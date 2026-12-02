@@ -131,6 +131,11 @@ DIAG = True
 ALIGN_PROCESS = True
 ALIGN_CHECK = 3          # 녹화마다 처음 이만큼은 같은 프로세스로도 정렬해 결과가 똑같은지 본다 (다르면 그 카메라는 예전 방식으로)
 
+# 느리게 도는 카메라 (2026-12-02 실측: 33.35ms 가 아니라 34.44ms 간격 = 초당 29장 · 다시 켜지 않은 카메라에서도 생김).
+# 셔터 맞추기에서 이만큼 기다려도 그대로면 기다리지 않고 그 카메라를 다시 켠다 (예전: 45초 기다린 뒤 실패).
+SLOW_WAIT_S = 6.0
+_META = None             # (이름, rs.frame_metadata_value) — 원인 확인용 컬러 프레임 메타데이터
+
 
 def _fmeta(fr):
     """(카메라 프레임 번호, SDK 도착 시각 epoch 초). 못 읽으면 빈 값."""
@@ -271,7 +276,7 @@ class _Recording:
                  clock: Optional[shutter.CameraClock] = None, aligner=None) -> None:
         self.rec = rv.RealSenseRecorder(serial)
         self.aligner = aligner    # 별도 프로세스 정렬 (align_proc.AlignProcess) — 없거나 고장이면 같은 프로세스에서 정렬
-        self.align_remote = self.align_inline = self.align_checked = self.align_mismatch = 0
+        self.align_remote = self.align_inline = self.align_checked = self.align_mismatch = self.align_updates = 0
         self.cam_name = cam_name
         self.go_at = go_at
         # 프리롤 (카운트다운): go_at ~ rec_at 사이 프레임은 실제 녹화와 같은 길(붙잡기 · 정렬 · 복사 · mp4 · npy 쓰기)로 처리하되
@@ -486,8 +491,12 @@ class _Recording:
             color = frames.get_color_frame(); depth = frames.get_depth_frame()
             if not color or not depth:
                 return None
+            raw = np.asanyarray(depth.get_data())
             try:
-                d_img = al.process(np.asanyarray(depth.get_data()))
+                fc = self._frame_calib(depth, color)
+                if fc is not None and fc != al.calib:
+                    al.update(fc); self.align_updates += 1      # 카메라가 데워지며 SDK 가 컬러 보정값을 고친다 → 이 프레임의 값으로
+                d_img = al.process(raw)
             except Exception as e:
                 al.fail(str(e))
                 logger.warning(f"[warm] {self.cam_name} 정렬 프로세스 오류 — 같은 프로세스 정렬로 계속: {e}")
@@ -499,8 +508,9 @@ class _Recording:
                     rc, rd = ref.get_color_frame(), ref.get_depth_frame()
                     if not (np.array_equal(np.asanyarray(rd.get_data()), d_img) and np.array_equal(np.asanyarray(rc.get_data()), c_img)):
                         self.align_mismatch += 1
+                        why = self._dump_mismatch(depth, color, raw, np.asanyarray(rd.get_data()), d_img, np)
                         al.fail("같은 프로세스 정렬과 결과가 다름")
-                        logger.error(f"[warm] {self.cam_name} 정렬 프로세스 결과가 같은 프로세스 정렬과 다름 — 이 카메라는 같은 프로세스 정렬로 바꿈")
+                        logger.error(f"[warm] {self.cam_name} 정렬 프로세스 결과가 같은 프로세스 정렬과 다름 ({why}) — 이 카메라는 같은 프로세스 정렬로 바꿈")
                         self.align_inline += 1
                         return rc, np.asanyarray(rc.get_data()).copy(), np.asanyarray(rd.get_data()).copy()
                 self.align_remote += 1
@@ -511,6 +521,42 @@ class _Recording:
             return None
         self.align_inline += 1
         return color, np.asanyarray(color.get_data()).copy(), np.asanyarray(depth.get_data()).copy()
+
+    @staticmethod
+    def _frame_calib(depth_frame, color_frame) -> Optional[dict]:
+        """이 프레임의 실제 보정값 (같은 프로세스 정렬이 쓰는 값). 못 읽으면 None."""
+        try:
+            from . import align_proc
+            return align_proc.calib_from(depth_frame.get_profile().as_video_stream_profile(),
+                                         color_frame.get_profile().as_video_stream_profile(), depth_frame.get_units())
+        except Exception:
+            return None
+
+    def _dump_mismatch(self, depth_frame, color_frame, raw, ref, got, np) -> str:
+        """정렬 결과가 다를 때 원인을 찾을 자료를 남긴다: 원본 depth · 두 결과 · 이 프레임의 실제 보정값과 정렬 프로세스에 넘긴 보정값.
+        runtime-real/capture/diag/align_mismatch/ (에피소드 폴더 밖 · NAS 로 가지 않음). 돌려주는 값은 로그에 쓰는 한 줄 요약."""
+        try:
+            diff = ref.astype(np.int32) - got.astype(np.int32)
+            summary = f"{int(np.count_nonzero(diff))}px 다름 · 최대 {int(np.abs(diff).max())}"
+        except Exception as e:
+            return f"비교 실패: {e}"
+        try:
+            from . import align_proc
+            fc = align_proc.calib_from(depth_frame.get_profile().as_video_stream_profile(),
+                                       color_frame.get_profile().as_video_stream_profile(), depth_frame.get_units())
+            pc = getattr(self.aligner, "calib", {}) or {}
+            keys = sorted(k for k in set(fc) | set(pc) if fc.get(k) != pc.get(k))
+            summary += f" · 보정값 차이 {', '.join(keys) if keys else '없음'}"
+            ep = Path(self.rec._out["color_path"]).parent
+            if ep.parent.name == "episodes":
+                d = ep.parent.parent / "diag" / "align_mismatch"; d.mkdir(parents=True, exist_ok=True)
+                stem = d / f"{time.strftime('%Y%m%d_%H%M%S')}_{ep.name}_{self.cam_name}"
+                np.savez_compressed(str(stem) + ".npz", raw=np.array(raw), inline=np.array(ref), process=np.array(got))
+                Path(str(stem) + ".json").write_text(json.dumps(dict(frame_calib=fc, process_calib=pc, differ=keys, summary=summary),
+                                                               ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception as e:
+            summary += f" · 자료 저장 실패: {e}"
+        return summary
 
     def _end_preroll(self) -> None:
         """프리롤 쓰기 스레드에 종료 신호 (녹화 첫 프레임 · 녹화 종료 때 한 번)."""
@@ -617,7 +663,7 @@ class _Recording:
             logger.warning(f"{self.rec.serial}({self.cam_name}): 프리롤 {self.warmed}프레임 처리 · 프리롤 중 받지 못함 {self.pre_missing}")
         if self.aligner is not None:
             logger.warning(f"{self.rec.serial}({self.cam_name}): 정렬 — 별도 프로세스 {self.align_remote}장 · 같은 프로세스 {self.align_inline}장 · "
-                           f"비교 {self.align_checked}장 중 다름 {self.align_mismatch}"
+                           f"비교 {self.align_checked}장 중 다름 {self.align_mismatch} · 보정값 갱신 {self.align_updates}번"
                            + (f" · 정렬 프로세스 사용 안 함: {self.aligner.broken}" if getattr(self.aligner, "broken", "") else ""))
         if self.dropped or self.missing or self.filled or self.dups:
             logger.warning(f"{self.rec.serial}({self.cam_name}): {self.frame_idx}프레임 저장 · 받지 못함 {self.missing} · 채움 {self.filled} · 처리 큐 드롭 {self.dropped} · 중복 건너뜀 {self.dups}")
@@ -658,6 +704,7 @@ class WarmCamera:
         self._reopen = threading.Event()     # 셔터 시점을 다시 잡으려고 스트림을 닫았다 여는 요청
         self.opened = 0                      # 지금까지 연 횟수
         self.aligner = None                  # 별도 프로세스 정렬 (ALIGN_PROCESS) — 카메라를 열 때 만든다
+        self._meta: Dict[str, int] = {}      # 최근 컬러 프레임 메타데이터 (노출 · 자동노출 · 카메라가 보고한 fps) — 느려지는 원인 확인용
 
     # ── 열기 · 루프 ──
     def open(self):
@@ -805,6 +852,7 @@ class WarmCamera:
                     if self._pv_n % max(1, round(rv.COLOR_FPS / PREVIEW_FPS)) == 0 or t - self._latest_at >= 0.2:
                         color = frames.get_color_frame()
                         if color:
+                            self._note_meta(color)
                             img = np.asanyarray(color.get_data()).copy()
                             with self._lock:
                                 self._latest, self._latest_at = img, t
@@ -843,6 +891,35 @@ class WarmCamera:
             return num, self.clock.add(num, float(color.get_timestamp()), _arrival(frames, now) * 1000.0)
         except Exception:
             return None
+
+    def _note_meta(self, color) -> None:
+        """컬러 프레임의 노출 관련 메타데이터를 적어 둔다 (미리보기 프레임마다 · 값만 읽는다)."""
+        global _META
+        try:
+            if _META is None:
+                v = _rs().frame_metadata_value
+                _META = tuple((k, getattr(v, k)) for k in ("actual_exposure", "auto_exposure", "actual_fps", "gain_level") if hasattr(v, k))
+            self._meta = {k: int(color.get_frame_metadata(key)) for k, key in _META if color.supports_frame_metadata(key)}
+        except Exception:
+            pass
+
+    def describe(self) -> str:
+        """느린 카메라 원인 확인용 한 줄: 최근 프레임 간격 · 노출(메타데이터 원값) · 자동노출 · 노출 우선 설정 · 카메라가 보고한 fps."""
+        parts = []
+        p = self.clock.recent_period()
+        parts.append(f"간격 {p:.2f}ms" if p else "간격 ?")
+        m = dict(self._meta)
+        if "actual_exposure" in m: parts.append(f"노출 {m['actual_exposure']}")
+        if "auto_exposure" in m: parts.append("자동노출 " + ("켬" if m["auto_exposure"] else "끔"))
+        if "gain_level" in m: parts.append(f"게인 {m['gain_level']}")
+        if "actual_fps" in m: parts.append(f"보고 fps {m['actual_fps']}")
+        try:
+            rs, s = _rs(), self._color_sensor
+            if s is not None and s.supports(rs.option.auto_exposure_priority):
+                parts.append("노출 우선 " + ("켬" if s.get_option(rs.option.auto_exposure_priority) else "끔"))
+        except Exception:
+            pass
+        return f"{self.camera_id}(" + " · ".join(parts) + ")"
 
     def reopen(self) -> None:
         """셔터 시점을 다시 잡는다 (녹화 중이면 아무것도 하지 않는다)."""
@@ -974,6 +1051,7 @@ class WarmCameraService:
                     continue
                 healthy = len(cams) >= self.EXPECTED and all(c.get_status()["connected"] for c in cams)
                 if healthy:
+                    self._log_slow()
                     continue                      # 정상일 때는 장치 목록을 다시 읽지 않는다 (읽는 데 ~0.7초)
                 serials = rv.discover_devices()
                 if serials and serials != [c.serial for c in cams]:
@@ -1034,7 +1112,28 @@ class WarmCameraService:
         """지금 4대 셔터 시차 (ms). 아직 재지 못했으면 None."""
         return shutter.spread({k: c.clock for k, c in self._cameras.items()})
 
-    def _wait_clocks(self, timeout: float) -> bool:
+    def unstable_cameras(self) -> List[str]:
+        """최근 프레임 간격이 정상이 아닌 카메라 (다시 켠 직후 느리게 도는 카메라 등)."""
+        return shutter.unstable({k: c.clock for k, c in self._cameras.items()}, nominal=1000.0 / rv.COLOR_FPS)
+
+    def describe_cameras(self, names: Optional[List[str]] = None) -> str:
+        """카메라별 간격 · 노출 상태 (names 가 없으면 4대 모두). 느린 카메라와 정상 카메라를 비교하려고 같이 적는다."""
+        return " / ".join(c.describe() for k, c in self._cameras.items() if names is None or k in names)
+
+    def _log_slow(self) -> None:
+        """느린 카메라가 생기거나 없어질 때 서버 로그에 4대 상태를 남긴다 (원인 확인용 · 5초마다 확인)."""
+        if FRAME_CLOCK != "counter":
+            return
+        try:
+            slow = self.unstable_cameras()
+        except Exception:
+            return
+        if slow != getattr(self, "_slow_seen", []):
+            self._slow_seen = slow
+            logger.warning("[warm] " + (f"느리게 도는 카메라 {', '.join(slow)}" if slow else "느린 카메라 없음") + " — " + self.describe_cameras())
+
+    def _wait_ready(self, timeout: float) -> bool:
+        """4대 시계가 준비될 때까지 (다시 켠 직후 등)."""
         end = time.time() + timeout
         while time.time() < end:
             if all(c.clock.ready() for c in self._cameras.values()):
@@ -1042,23 +1141,44 @@ class WarmCameraService:
             time.sleep(0.1)
         return False
 
+    def _wait_steady(self, timeout: float) -> List[str]:
+        """4대가 정상 간격으로 돌 때까지 기다린다. 그래도 느린 카메라 목록 (없으면 [])."""
+        end = time.time() + timeout
+        while True:
+            slow = self.unstable_cameras()
+            if not slow or time.time() >= end:
+                return slow
+            time.sleep(0.1)
+
     def align_shutter(self, target: float = 10.0, max_tries: int = 10, log=None) -> dict:
         """4대 셔터 시차를 target(ms) 안으로. 벗어난 카메라를 한 대씩만 다시 켠다 (동시에 열면 장치가 멈출 수 있다)."""
         say = log or (lambda m: logger.warning("[shutter] " + m))
-        t0, history = time.time(), []
+        t0, history, width = time.time(), [], None
         for n in range(max_tries + 1):
-            if not self._wait_clocks(20.0):
+            if not self._wait_ready(45.0):
                 return dict(ok=False, reason="카메라 시각을 읽지 못함 (연결 · 메타데이터 확인)", tries=n, history=history, seconds=round(time.time() - t0, 1))
-            values, period = shutter.phases({k: c.clock for k, c in self._cameras.items()})
-            width = shutter.arc(list(values.values()), period)
-            history.append(round(width, 1))
-            if width <= target:
-                say(f"셔터 시차 {width:.1f}ms (다시 켠 횟수 {n})")
-                return dict(ok=True, spread_ms=round(width, 2), tries=n, history=history, seconds=round(time.time() - t0, 1))
-            if n == max_tries:
-                break
-            cam = self._cameras[shutter.plan(values, period, target)[0]]
-            say(f"셔터 시차 {width:.1f}ms > {target:g}ms — {cam.camera_id} 다시 켬")
+            slow = self._wait_steady(SLOW_WAIT_S)
+            if slow:
+                # 느린 카메라 (초당 29장 등): 기다려도 안 풀리면 그 카메라를 다시 켠다 · 4대 상태를 같이 남겨 원인을 본다
+                info = self.describe_cameras()
+                if n == max_tries:
+                    return dict(ok=False, reason=f"{', '.join(slow)} 프레임 간격이 정상으로 돌아오지 않음 — {info}", tries=n, history=history,
+                                seconds=round(time.time() - t0, 1))
+                nominal = 1000.0 / rv.COLOR_FPS
+                per = {k: self._cameras[k].clock.recent_period() for k in slow}
+                cam = self._cameras[max(slow, key=lambda k: abs((per[k] or 1e9) - nominal))]   # 설정 간격에서 가장 먼 카메라
+                say(f"{cam.camera_id} 느리게 돎 ({SLOW_WAIT_S:g}초 지나도 그대로) — 다시 켬 · {info}")
+            else:
+                values, period = shutter.phases({k: c.clock for k, c in self._cameras.items()})
+                width = shutter.arc(list(values.values()), period)
+                history.append(round(width, 1))
+                if width <= target:
+                    say(f"셔터 시차 {width:.1f}ms (다시 켠 횟수 {n})")
+                    return dict(ok=True, spread_ms=round(width, 2), tries=n, history=history, seconds=round(time.time() - t0, 1))
+                if n == max_tries:
+                    break
+                cam = self._cameras[shutter.plan(values, period, target)[0]]
+                say(f"셔터 시차 {width:.1f}ms > {target:g}ms — {cam.camera_id} 다시 켬")
             before = cam.opened
             cam.reopen()
             end = time.time() + 30
@@ -1066,7 +1186,8 @@ class WarmCameraService:
                 time.sleep(0.1)
             if cam.opened == before:
                 return dict(ok=False, reason=f"{cam.camera_id} 다시 켜기 실패", tries=n + 1, history=history, seconds=round(time.time() - t0, 1))
-        return dict(ok=False, reason=f"{max_tries}번 안에 맞추지 못함", spread_ms=round(width, 2), tries=max_tries, history=history, seconds=round(time.time() - t0, 1))
+        return dict(ok=False, reason=f"{max_tries}번 안에 맞추지 못함", spread_ms=None if width is None else round(width, 2), tries=max_tries,
+                    history=history, seconds=round(time.time() - t0, 1))
 
     def serials(self) -> List[str]:
         return [c.serial for c in self._cameras.values()]
@@ -1139,7 +1260,7 @@ class WarmSession:
                             missing=r.missing, filled=r.filled, dropped=r.dropped, dups=r.dups, warmed=r.warmed,
                             pre_missing=r.pre_missing, num0=r._num0, error=r.rec._capture_error or r.rec._writer_error or "",
                             align_remote=r.align_remote, align_inline=r.align_inline, align_checked=r.align_checked,
-                            align_mismatch=r.align_mismatch, align_broken=getattr(r.aligner, "broken", "") if r.aligner is not None else "no process")
+                            align_mismatch=r.align_mismatch, align_updates=r.align_updates, align_broken=getattr(r.aligner, "broken", "") if r.aligner is not None else "no process")
                 (d / f"{name}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
             (d / "cpu.csv").write_text("pc_time,system_cpu_pct,process_cpu_pct\n" + "\n".join(f"{t:.3f},{a},{b}" for t, a, b in cpu) + "\n", encoding="utf-8")
         except Exception as e:
