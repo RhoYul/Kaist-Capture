@@ -212,6 +212,8 @@ class Exporter:
         self.cfg,self.db=cfg,db
         self.root=Path(cfg['data_dir']); self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='export')
         self.locks={}; self.lock=threading.RLock()
+        # NAS 저장 일시정지 (업데이트 전에 멈춘다). 메모리에만 두므로 서버가 다시 켜지면 저절로 풀려 대기열을 이어 간다
+        self.nas_cv=threading.Condition(); self.nas_paused=False; self.nas_active=None; self.nas_stopping=False
         # 에피소드 ID 칸이 생기기 전의 작업 로그는 작업 기록으로 채운다 (관리자 로그 탐색용)
         with db.connect() as c:
             for j in db.all('job'):
@@ -219,8 +221,9 @@ class Exporter:
                     c.execute('UPDATE events SET episode=?, station=? WHERE entity=? AND episode IS NULL',(j['episode_id'],j.get('station'),j['id']))
         for j in db.all('job'):
             if j['status'] in ('queued','extracting','converting','nas_copy','verifying'):
-                # 같은 PC 원본은 촬영 PC 에 그대로 있으니 다시 이어서 저장한다. ZIP 으로 받은 것은 수동 재시도
-                if j.get('mode')=='local' and Path(j.get('source','')).is_dir():
+                # 같은 PC 원본은 촬영 PC 에 그대로 있으니, ZIP 은 다 받은 묶음이 남아 있으면 다시 이어서 저장한다 (업데이트로 재시작해도 이어 감)
+                bundle=self.upload_path(j['id']) if j.get('mode')!='local' else None
+                if (j.get('mode')=='local' and Path(j.get('source','')).is_dir()) or (bundle and bundle.is_file() and bundle.stat().st_size==j.get('size')):
                     db.patch('job',j['id'],status='queued',error=None,progress=0); self.pool.submit(self.process,j['id']); continue
                 db.patch('job',j['id'],status='failed',error='서버가 재시작되었습니다. 재시도하세요.')
         self._qc_init()
@@ -237,6 +240,24 @@ class Exporter:
             if key and not waited: self.db.patch('job',key,waiting_recording=True); waited=True
             time.sleep(0.2)
         if waited: self.db.patch('job',key,waiting_recording=False)
+    # ── NAS 저장 일시정지: 지금 저장 중인 에피소드는 끝까지 하고, 다음 것부터 시작하지 않는다 (대기열은 '처리 대기' 로 남는다) ──
+    def pause_nas(self):
+        with self.nas_cv: self.nas_paused=True
+    def resume_nas(self):
+        with self.nas_cv: self.nas_paused=False; self.nas_cv.notify_all()
+    def stop_nas(self):
+        """서버를 끌 때: 일시정지로 기다리던 작업을 깨워 그대로(처리 대기) 두고 끝낸다."""
+        with self.nas_cv: self.nas_stopping=True; self.nas_cv.notify_all()
+    def wait_nas_idle(self,timeout=None):
+        """일시정지 후 지금 저장 중인 작업이 끝날 때까지 기다린다. 끝났으면 True."""
+        with self.nas_cv: return self.nas_cv.wait_for(lambda:self.nas_active is None,timeout)
+    def _nas_enter(self,key):
+        with self.nas_cv:
+            while self.nas_paused and not self.nas_stopping: self.nas_cv.wait()
+            if self.nas_stopping: return False
+            self.nas_active=key; return True
+    def _nas_leave(self):
+        with self.nas_cv: self.nas_active=None; self.nas_cv.notify_all()
     # ── QC 대기열: 같은 PC 촬영 원본의 QC 를 여기서 돌린다 (촬영 서버는 촬영만) ──
     # PhysicalAI 원본 QC 를 별도 프로세스(studio.qc_worker)로 낮은 우선순위에서 실행한다.
     # 녹화가 시작되면 돌던 QC 프로세스를 바로 일시정지하고 녹화가 끝나면 멈춘 곳부터 이어 돌린다 → 녹화 프레임에 영향 없음.
@@ -446,6 +467,12 @@ class Exporter:
         try: return list(pool.map(fn,items))
         finally: pool.shutdown(wait=True,cancel_futures=True)   # 하나라도 실패하면 남은 것은 시작하지 않는다
     def process(self,key):
+        if not self._nas_enter(key): return          # 서버 종료 중 — 처리 대기 그대로 두고 다음에 켤 때 이어서
+        try:
+            j=self.db.get('job',key)
+            if j and j['status']=='queued': self._process(key)   # 일시정지 동안 이미 처리된 · 바뀐 작업은 건너뛴다
+        finally: self._nas_leave()
+    def _process(self,key):
         start=time.perf_counter(); timing={}
         j=self.db.get('job',key); workspace=self.root/'work'/key; local=j.get('mode')=='local'
         try:

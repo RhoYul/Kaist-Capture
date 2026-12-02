@@ -17,7 +17,7 @@ TOP_FILES = ('README.md', 'requirements.txt', 'requirements-dev.txt', 'SOURCE_PR
 SKIP_SUFFIX = {'.pyc', '.pyo', '.log', '.prev', '.old', '.zip', '.part'}
 REQUIRED = ('studio/app.py', 'studio/update.py', 'tools/Server.ps1', 'tools/Apply-Update.ps1')
 MAX_BYTES = 50 * 2**20
-IN_PROGRESS = ('staged', 'stopping', 'applying', 'starting', 'rolling_back')
+IN_PROGRESS = ('waiting_nas', 'staged', 'stopping', 'applying', 'starting', 'rolling_back')
 
 
 def _top_ok(name): return name in TOP_FILES or name.lower().endswith('.cmd')

@@ -108,7 +108,7 @@ def create_app(cfg):
                 if hasattr(capture.preview,'shutdown'): capture.preview.shutdown()   # 스트림을 닫고 기다린다
                 else:
                     for cam in capture.preview._cameras.values(): cam.stop()
-        if exporter: exporter.stop_qc(); exporter.pool.shutdown(wait=True)
+        if exporter: exporter.stop_qc(); exporter.stop_nas(); exporter.pool.shutdown(wait=True)
     app=FastAPI(title='PhysicalAI KAIST Platform',lifespan=lifespan)
     app.state.db=db;app.state.capture=capture;app.state.exporter=exporter
     async def auth(request:Request):
@@ -243,7 +243,7 @@ def create_app(cfg):
     def machine_overview():
         nas=resolve_nas_cached(cfg)
         return dict(role='export',demo=cfg['demo'],nas_root=cfg['nas_root'],nas_configured=bool(nas_candidates(cfg)),
-                    nas_reachable=nas is not None,nas_active=str(nas) if nas else None,
+                    nas_reachable=nas is not None,nas_active=str(nas) if nas else None,nas_paused=exporter.nas_paused,
                     stations=db.all('station'),tasks=db.all('task'),jobs=db.all('job')[:100],logs=db.logs(limit=50),
                     version=VERSION,update=update.last_status(install_root))
     @app.post('/api/machine/update',dependencies=[Depends(machine)])
@@ -257,16 +257,43 @@ def create_app(cfg):
             except Exception: return False
         for s in db.all('station'):
             if s.get('busy') and fresh(s): raise HTTPException(409,'촬영 PC 가 '+{'recording':'녹화','qc':'QC','calibrating':'캘리브레이션'}.get(s['busy'],str(s['busy']))+' 중입니다. 끝난 뒤 다시 누르세요')
-        if any(j['status'] in ('receiving','queued','extracting','nas_copy','verifying') for j in db.all('job')):
-            raise HTTPException(409,'NAS 저장 처리 중입니다. 끝난 뒤 다시 누르세요')
+        if any(j['status']=='receiving' for j in db.all('job')):
+            raise HTTPException(409,'다른 촬영 PC 에서 원본을 받는 중입니다. 끝난 뒤 다시 누르세요')
         data=await request.body()
         result=await asyncio.to_thread(update.stage,install_root,data,VERSION)
         if result['version']==VERSION:
             update._write_status(install_root,status='ok',version=VERSION,**{'from':VERSION},message='이미 최신 코드입니다')
             return dict(ok=True,already=True,version=VERSION)
-        update.launch_apply(install_root,result['version'])
-        db.log('update','원격 업데이트 받음: '+VERSION+' → '+result['version']+' (파일 '+str(result['files'])+'개) · 서버 재시작')
-        return dict(ok=True,version=result['version'],**{'from':VERSION})
+        # NAS 저장을 멈추고 → 지금 저장 중인 에피소드가 끝나면 업데이트 → 서버가 다시 켜지면 대기열을 이어서 저장한다
+        exporter.pause_nas(); active=exporter.nas_active
+        waiting=sum(j['status']=='queued' for j in db.all('job'))
+        db.log('update','원격 업데이트 받음: '+VERSION+' → '+result['version']+' (파일 '+str(result['files'])+'개) · NAS 저장 일시정지'
+               +(' (저장 중인 1건 끝나면 시작)' if active else '')+(f' · 대기 {waiting}건은 재시작 후 이어서 저장' if waiting else ''))
+        threading.Thread(target=update_after_nas,args=(result['version'],),daemon=True,name='update-wait').start()
+        return dict(ok=True,version=result['version'],nas_waiting=bool(active),queued=waiting,**{'from':VERSION})
+    def update_after_nas(ver):
+        """(업데이트 대기 스레드) 저장 중인 작업이 끝나면 업데이트 스크립트를 띄운다. 업데이트가 이 서버를 끄지 못하고
+        끝나면(미룸 · 실패 · 되돌림) NAS 저장을 다시 시작한다 — 일시정지가 남아 저장이 멈춘 채로 있지 않게."""
+        try:
+            timeout=0
+            while not exporter.wait_nas_idle(timeout):   # 기다리는 동안 30초마다 상태를 새로 써서 '10분 넘게 멈춘 기록' 으로 보이지 않게
+                timeout=30
+                update._write_status(install_root,status='waiting_nas',version=ver,**{'from':VERSION},
+                                     message='NAS 저장 일시정지 · 저장 중인 에피소드가 끝나면 업데이트합니다')
+            exporter.wait_recording()
+            update._write_status(install_root,status='staged',version=ver,**{'from':VERSION},message='업데이트 파일을 받았습니다 · 서버 재시작 준비')
+            update.launch_apply(install_root,ver)
+            deadline=time.time()+900
+            while time.time()<deadline:          # 정상이면 곧 이 서버가 꺼진다 (여기까지 오지 않음)
+                time.sleep(2)
+                s=update.last_status(install_root) or {}
+                if s.get('status') not in update.IN_PROGRESS: break
+            reason=(update.last_status(install_root) or {}).get('message') or '업데이트가 끝나지 않음'
+        except Exception as e:
+            reason=f'{type(e).__name__}: {e}'
+            update._write_status(install_root,status='failed',version=ver,**{'from':VERSION},message='업데이트 시작 실패: '+reason)
+        exporter.resume_nas()
+        db.log('update','업데이트가 서버를 재시작하지 않아 NAS 저장을 다시 시작합니다 ('+reason+')','warning')
     @app.post('/api/machine/tasks',dependencies=[Depends(machine)])
     def machine_create_task(body:Task): return create_task_record(body)
     @app.post('/api/machine/tasks/{key}/toggle',dependencies=[Depends(machine)])
@@ -286,8 +313,11 @@ def create_app(cfg):
         """정상 종료: 카메라 스트림을 닫고 기다린 뒤 프로세스를 끝낸다 (강제 종료로 카메라가 멈추는 것을 막는다)."""
         if capture and capture.busy: raise HTTPException(409,'촬영 / QC / 캘리브레이션 진행 중입니다. 끝난 뒤 다시 시도하세요')
         if capture and capture.transferring: raise HTTPException(409,'서버로 전송 중입니다. 끝난 뒤 다시 시도하세요')
-        if exporter and any(j['status'] in ('queued','extracting','nas_copy','verifying') for j in db.all('job')):
-            raise HTTPException(409,'NAS 저장 처리 중입니다. 끝난 뒤 다시 시도하세요')
+        if exporter:
+            # 업데이트로 NAS 저장을 일시정지했으면 저장 중인 작업만 없으면 된다 (대기열은 다시 켤 때 이어서 저장)
+            busy=exporter.nas_active is not None if exporter.nas_paused else \
+                 any(j['status'] in ('queued','extracting','nas_copy','verifying') for j in db.all('job'))
+            if busy: raise HTTPException(409,'NAS 저장 처리 중입니다. 끝난 뒤 다시 시도하세요')
         def bye():
             time.sleep(0.3)
             try:
